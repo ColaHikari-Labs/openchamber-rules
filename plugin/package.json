@@ -1,0 +1,8 @@
+{
+  "name": "rules",
+  "type": "module",
+  "exports": {
+    ".": "./index.js"
+  },
+  "private": true
+}
