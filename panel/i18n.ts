@@ -102,6 +102,9 @@ const en = {
   'form.descriptionPlaceholder': 'What this set is for',
   'form.privateNamePlaceholder': 'Project rules',
   'form.ruleHelper': 'This text is what the agent reads.',
+  'form.ruleAgentInherit': 'Follows the rule set',
+  'form.ruleAgentInheritSet': 'Follows the rule set · {agents}',
+  'form.ruleAgentHelper': 'Empty follows the rule set\'s agent scope; pick agents to override it for this rule only.',
 
   'sets.title': 'Rule sets',
   'sets.empty': 'No rule sets yet.',
@@ -121,6 +124,7 @@ const en = {
   'rules.edit': 'Edit rule…',
   'rules.delete': 'Delete rule…',
   'rules.deleteConfirm': 'Delete “{text}”?',
+  'rules.agentOverride': 'only {agents}',
 
   'project.privateTitle': 'Private rule sets',
   'project.privateCreate': '+ Create a private set',
@@ -254,6 +258,9 @@ const zh: Record<MessageKey, string> = {
   'form.descriptionPlaceholder': '这个规则集的用途',
   'form.privateNamePlaceholder': '项目规则',
   'form.ruleHelper': '这段文本就是 agent 读到的内容。',
+  'form.ruleAgentInherit': '跟随规则集',
+  'form.ruleAgentInheritSet': '跟随规则集 · {agents}',
+  'form.ruleAgentHelper': '空着表示跟随规则集的 agent 范围；选择 agent 只为这一条规则覆盖。',
 
   'sets.title': '规则集',
   'sets.empty': '还没有规则集。',
@@ -273,6 +280,7 @@ const zh: Record<MessageKey, string> = {
   'rules.edit': '编辑规则…',
   'rules.delete': '删除规则…',
   'rules.deleteConfirm': '删除“{text}”？',
+  'rules.agentOverride': '仅 {agents}',
 
   'project.privateTitle': '私有规则集',
   'project.privateCreate': '+ 创建私有规则集',

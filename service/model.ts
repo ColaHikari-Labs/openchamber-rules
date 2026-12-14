@@ -5,7 +5,7 @@ import { access } from 'node:fs/promises';
 import path from 'node:path';
 import * as store from './db.ts';
 import type { ProjectRow, RuleSetRow, SqlDb } from './db.ts';
-import { composePartition, composeRules, INSTRUCTIONS_BUDGET, type ComposeResult, type ComposeSet } from './compose.ts';
+import { composePartition, composeRules, effectiveAgents, INSTRUCTIONS_BUDGET, type ComposeResult, type ComposeSet } from './compose.ts';
 import { gitCommonDir } from './git.ts';
 import { agentList } from '../shared.ts';
 import type { ApiDroppedRule, ApiPreview, ApiProject, ApiRuleSet } from '../shared.ts';
@@ -64,6 +64,7 @@ const addComposeSet = (db: SqlDb, sets: ComposeSet[], set: RuleSetRow): void => 
         ruleSetName: set.name,
         type: rule.type,
         text: rule.text,
+        agent: agentList(rule.agent),
       })),
   });
 };
@@ -107,18 +108,25 @@ export const previewProject = (db: SqlDb, projectId: string): ApiPreview | null 
   const globalAgents = composePartition(globalSets).byAgent;
   const privateAgents = composePartition(privateSets).byAgent;
   // composePartition leaves out an agent whose text kept nothing, because
-  // nothing would be delivered. Its drops still have to be shown, so the sets
-  // that name it are composed again for that case.
+  // nothing would be delivered. Its drops still have to be shown, so the rules
+  // that name it are composed again for that case, rule by rule.
+  const scopedTo = (scoped: ComposeSet[], agent: string): ComposeSet[] => scoped
+    .map((set) => ({ ...set, rules: set.rules.filter((rule) => effectiveAgents(rule, set).includes(agent)) }))
+    .filter((set) => set.rules.length > 0);
   const partOf = (byAgent: Map<string, ComposeResult>, scope: AgentPart['scope'], agent: string): AgentPart => {
     const scoped = scope === 'global' ? globalSets : privateSets;
     return {
       scope,
-      result: byAgent.get(agent)
-        ?? composeRules(scoped.filter((set) => set.agent.includes(agent)), INSTRUCTIONS_BUDGET),
+      result: byAgent.get(agent) ?? composeRules(scopedTo(scoped, agent), INSTRUCTIONS_BUDGET),
     };
   };
+  // A rule may name an agent its set does not, so the preview's agent list is
+  // the union of both levels' scopes.
   const agentNames = new Set<string>();
-  for (const set of sets) for (const agent of set.agent) agentNames.add(agent);
+  for (const set of sets) {
+    for (const agent of set.agent) agentNames.add(agent);
+    for (const rule of set.rules) for (const agent of effectiveAgents(rule, set)) agentNames.add(agent);
+  }
   const agents = [...agentNames]
     .sort((a, b) => a.localeCompare(b))
     .map((agent) => {
@@ -171,6 +179,7 @@ export const toApiRuleSet = (db: SqlDb, set: RuleSetRow, projectName: string | n
     text: rule.text,
     position: rule.position,
     enabled: rule.enabled === 1,
+    agent: agentList(rule.agent),
   })),
 });
 

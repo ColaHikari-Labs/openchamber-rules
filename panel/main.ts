@@ -81,8 +81,10 @@ const draft = {
   setAgent: '',
   newRuleType: 'required' as RuleType,
   newRuleText: '',
+  newRuleAgent: '',
   editType: 'required' as RuleType,
   editRuleText: '',
+  editRuleAgent: '',
   privateSetName: '',
 };
 
@@ -244,7 +246,7 @@ const loadAgents = async (key: string): Promise<void> => {
   } finally {
     if (state.agentsFor === key) {
       state.agentsLoading = false;
-      if (state.detailsOpen || state.newSetOpen) render();
+      if (state.detailsOpen || state.newSetOpen || state.addingRule || state.editingRuleId) render();
     }
   }
 };
@@ -433,35 +435,61 @@ const deleteSet = (set: ApiRuleSet): void => {
 
 const addRule = (set: ApiRuleSet): void => {
   const text = draft.newRuleText.trim();
-  if (!text) return;
+  const agent = typedAgents(draft.newRuleAgent);
+  if (!text || !agent) return;
   void mutate(async () => {
     await api('POST', `/sets/${set.id}/rules`, {
       type: draft.newRuleType,
       text,
+      // Empty inherits the set's scope; an empty string is not a valid agent
+      // name, so the field is left out entirely.
+      ...(agent.length > 0 ? { agent: agent.join(', ') } : {}),
     });
     draft.newRuleText = '';
+    draft.newRuleAgent = '';
     state.addingRule = false;
+    state.agentOpen = null;
     notify(t('notice.ruleAdded'));
   });
+};
+
+const openAddRule = (set: ApiRuleSet): void => {
+  state.addingRule = true;
+  state.confirm = '';
+  state.agentOpen = null;
+  draft.newRuleAgent = '';
+  void loadAgents(`add:${set.id}`);
+  render();
 };
 
 const startEditRule = (rule: ApiRule): void => {
   state.editingRuleId = rule.id;
   state.confirm = '';
+  state.agentOpen = null;
   draft.editType = rule.type;
   draft.editRuleText = rule.text;
+  draft.editRuleAgent = rule.agent.join(', ');
+  void loadAgents(rule.id);
   render();
 };
 
 const saveRule = (rule: ApiRule): void => {
   const text = draft.editRuleText.trim();
-  if (!text) return;
+  const agent = typedAgents(draft.editRuleAgent);
+  if (!text || !agent) return;
   void mutate(async () => {
     await api('PATCH', `/rules/${rule.id}`, {
       type: draft.editType,
       text,
+      // An empty selection inherits the set: a rule that had an override must
+      // send `[]` to clear it, since PATCH leaves an omitted field unchanged.
+      // A rule that never had one sends nothing, because `''` is a bad name.
+      ...(agent.length > 0
+        ? { agent: agent.join(', ') }
+        : rule.agent.length > 0 ? { agent: [] } : {}),
     });
     state.editingRuleId = null;
+    state.agentOpen = null;
     notify(t('notice.ruleSaved'));
   });
 };
@@ -555,6 +583,17 @@ const scopeLine = (set: ApiRuleSet): string => {
     : t('scope.summaryGlobal', { rules });
   return set.agent.length === 0 ? base : `${base} · ${t('scope.agents', { agents: set.agent.join(', ') })}`;
 };
+
+/**
+ * A rule's empty agent picker means "inherit the set", not "every agent". When
+ * the set is scoped the label names what the rule inherits.
+ */
+const inheritsSetAgents = (set: ApiRuleSet): { empty: string; helper: string } => ({
+  empty: set.agent.length === 0
+    ? t('form.ruleAgentInherit')
+    : t('form.ruleAgentInheritSet', { agents: set.agent.join(', ') }),
+  helper: t('form.ruleAgentHelper'),
+});
 
 const renderHeader = (): HTMLElement => {
   const header = el('header', 'top');
@@ -872,12 +911,14 @@ const AGENT_SOURCE_KEYS: Record<ApiAgentSource, Parameters<typeof t>[0]> = {
  * `key` identifies the form holding the field (a set id, or `new` for the
  * create form) so only one popover can be open at a time. `draftKey` picks the
  * draft string to read and write; `refresh` re-evaluates that form's submit
- * button after every change.
+ * button after every change. `inherit` swaps the empty state's copy for a form
+ * whose blank value means "follow something else".
  */
 const renderAgentField = (
   key: string,
-  draftKey: 'setAgent' | 'newSetAgent',
+  draftKey: 'setAgent' | 'newSetAgent' | 'newRuleAgent' | 'editRuleAgent',
   refresh: () => void,
+  inherit?: { empty: string; helper: string },
 ): HTMLElement => {
   const field = el('div', 'agent-field');
   const label = el('span', 'agent-label', t('form.agent'));
@@ -898,7 +939,7 @@ const renderAgentField = (
   error.setAttribute('role', 'alert');
   const helper = el('p', 'agent-help', state.agentsLoading
     ? t('form.agentLoading')
-    : state.agentsFailed ? t('form.agentFallback') : t('form.agentHelper'));
+    : state.agentsFailed ? t('form.agentFallback') : inherit?.helper ?? t('form.agentHelper'));
 
   const selected = (): string[] => typedAgents(draft[draftKey]) ?? [];
   let search: HTMLInputElement | null = null;
@@ -915,7 +956,7 @@ const renderAgentField = (
     const current = selected();
     chips.replaceChildren();
     if (current.length === 0) {
-      chips.append(el('span', 'agent-placeholder', t('form.agentPlaceholder')));
+      chips.append(el('span', 'agent-placeholder', inherit?.empty ?? t('form.agentPlaceholder')));
       return;
     }
     for (const name of current) {
@@ -1118,6 +1159,11 @@ const renderRuleRow = (set: ApiRuleSet, rule: ApiRule, index: number): HTMLEleme
   typeLabel.dataset.type = rule.type;
   line.append(typeLabel);
   line.append(el('span', 'rule-text', rule.text));
+  // The set's own scope is shown in the rail and the detail line, so this badge
+  // only marks the exception: this rule reaches fewer agents than its set.
+  if (rule.agent.length > 0) {
+    line.append(el('span', 'rule-agent', t('rules.agentOverride', { agents: rule.agent.join(', ') })));
+  }
 
   const tools = el('div', 'rule-tools');
   const toggle = controlHandle(mountSwitch, {
@@ -1164,11 +1210,12 @@ const renderRuleRow = (set: ApiRuleSet, rule: ApiRule, index: number): HTMLEleme
   return row;
 };
 
-const renderRuleEditor = (rule: ApiRule): HTMLElement => {
+const renderRuleEditor = (set: ApiRuleSet, rule: ApiRule): HTMLElement => {
   const box = el('div', 'surface editor');
   let saveButton: Handle<any> | null = null;
+  const agentsValid = (): boolean => typedAgents(draft.editRuleAgent) !== null;
   const refreshSave = (): void => saveButton?.update({
-    disabled: !draft.editRuleText.trim(),
+    disabled: !draft.editRuleText.trim() || !agentsValid(),
   });
   const fields = el('div', 'editor-fields');
   const typeWrap = el('div', 'editor-type');
@@ -1199,11 +1246,12 @@ const renderRuleEditor = (rule: ApiRule): HTMLElement => {
       refreshSave();
     },
   }));
+  box.append(renderAgentField(rule.id, 'editRuleAgent', refreshSave, inheritsSetAgents(set)));
   const actions = el('div', 'form-actions');
   const save = controlHandle(mountButton, {
     label: t('actions.saveRule'),
     size: 'sm',
-    disabled: !draft.editRuleText.trim(),
+    disabled: !draft.editRuleText.trim() || !agentsValid(),
     onClick: () => saveRule(rule),
   });
   saveButton = save.handle;
@@ -1214,6 +1262,7 @@ const renderRuleEditor = (rule: ApiRule): HTMLElement => {
     variant: 'secondary',
     onClick: () => {
       state.editingRuleId = null;
+      state.agentOpen = null;
       render();
     },
   }));
@@ -1241,8 +1290,9 @@ const renderAddRule = (set: ApiRuleSet): HTMLElement => {
   typeWrap.append(newRuleTypeSelect.node);
   fields.append(typeWrap);
   let addButton: Handle<any> | null = null;
+  const agentsValid = (): boolean => typedAgents(draft.newRuleAgent) !== null;
   const refreshAdd = (): void => addButton?.update({
-    disabled: !draft.newRuleText.trim(),
+    disabled: !draft.newRuleText.trim() || !agentsValid(),
   });
   form.append(fields);
   form.append(control(mountTextField, {
@@ -1256,11 +1306,12 @@ const renderAddRule = (set: ApiRuleSet): HTMLElement => {
       refreshAdd();
     },
   }));
+  form.append(renderAgentField(`add:${set.id}`, 'newRuleAgent', refreshAdd, inheritsSetAgents(set)));
   const actions = el('div', 'form-actions');
   const add = controlHandle(mountButton, {
     label: t('actions.addRule'),
     size: 'sm',
-    disabled: !draft.newRuleText.trim(),
+    disabled: !draft.newRuleText.trim() || !agentsValid(),
     onClick: () => addRule(set),
   });
   addButton = add.handle;
@@ -1271,6 +1322,8 @@ const renderAddRule = (set: ApiRuleSet): HTMLElement => {
     variant: 'secondary',
     onClick: () => {
       state.addingRule = false;
+      state.agentOpen = null;
+      draft.newRuleAgent = '';
       render();
     },
   }));
@@ -1300,7 +1353,7 @@ const renderRulesSection = (set: ApiRuleSet): HTMLElement => {
   }
 
   for (const [index, rule] of set.rules.entries()) {
-    if (state.editingRuleId === rule.id) section.append(renderRuleEditor(rule));
+    if (state.editingRuleId === rule.id) section.append(renderRuleEditor(set, rule));
     else section.append(renderRuleRow(set, rule, index));
   }
 
@@ -1311,9 +1364,7 @@ const renderRulesSection = (set: ApiRuleSet): HTMLElement => {
     slot.type = 'button';
     slot.textContent = t('rules.addSlot');
     slot.addEventListener('click', () => {
-      state.addingRule = true;
-      state.confirm = '';
-      render();
+      openAddRule(set);
     });
     section.append(slot);
   }

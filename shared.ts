@@ -19,12 +19,12 @@ export const isRuleType = (value: unknown): value is RuleType => (
 /** An agent name a set can be scoped to. Commas are excluded: the DB column joins names with them. */
 export const AGENT_NAME_PATTERN = /^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$/;
 
-/** A set with no agent reaches every agent; an empty list is "all agents". */
+/** A row with no agent inherits: empty on a set means every agent, empty on a rule means the set's scope. */
 export const agentList = (value: string | null | undefined): string[] => (
   value ? value.split(',').filter(Boolean) : []
 );
 
-/** The `rule_sets.agent` column: NULL when the whole set reaches every agent. */
+/** The `rule_sets.agent` and `rules.agent` columns: NULL when the row names no agent. */
 export const agentColumn = (agent: string[]): string | null => (agent.length > 0 ? agent.join(',') : null);
 
 export type ApiAgentSource = 'builtin' | 'user' | 'project' | 'used';
@@ -73,6 +73,8 @@ export type ApiRule = {
   text: string;
   position: number;
   enabled: boolean;
+  /** The agents this one rule is scoped to; empty when it inherits its set's scope. */
+  agent: string[];
 };
 
 export type ApiRuleSet = {

@@ -10,7 +10,7 @@ import { createServiceHost, readSessionEventRequest, SESSION_EVENTS_PATH } from 
 import { listAgents } from './agents.ts';
 import * as store from './db.ts';
 import { openDatabase, isUniqueViolation } from './db.ts';
-import type { SqlDb } from './db.ts';
+import type { RuleRow, SqlDb } from './db.ts';
 import { INSTRUCTIONS_BUDGET } from './compose.ts';
 import { injectAll, injectProjects, type InstructionsHost } from './inject.ts';
 import {
@@ -31,7 +31,7 @@ import {
   syncWorkspace,
   toApiRuleSet,
 } from './model.ts';
-import { AGENT_NAME_PATTERN, RULE_TYPES } from '../shared.ts';
+import { AGENT_NAME_PATTERN, RULE_TYPES, agentList } from '../shared.ts';
 import type { ApiBootstrap, ApiInjectReport } from '../shared.ts';
 
 const EXTENSION_ID = 'rules';
@@ -148,6 +148,17 @@ const requireSet = (db: SqlDb, ruleSetId: string) => {
   if (!set) throw new HttpError(404, 'not_found', 'No such rule set.');
   return set;
 };
+
+/** What every rule route answers with, so create, read and patch agree on the shape. */
+const toApiRule = (rule: RuleRow) => ({
+  id: rule.id,
+  ruleSetId: rule.rule_set_id,
+  type: rule.type,
+  text: rule.text,
+  position: rule.position,
+  enabled: rule.enabled === 1,
+  agent: agentList(rule.agent),
+});
 
 const isCheckViolation = (error: unknown): boolean => (
   /CHECK constraint failed/i.test(error instanceof Error ? error.message : String(error))
@@ -541,24 +552,16 @@ const main = async (): Promise<void> => {
       if (!store.isRuleType(type)) throw new HttpError(400, 'invalid', `type must be one of ${RULE_TYPES.join(', ')}.`);
       const text = requireString(body.text, 'text', 20_000);
       const enabled = optionalBoolean(body.enabled, 'enabled') ?? true;
+      const agent = optionalAgentList(body.agent, 'agent');
       const rule = await serial(async () => {
         requireSet(db, id);
-        const created = db.transaction(() => store.createRule(db, { ruleSetId: id, type, text, enabled }));
+        const created = db.transaction(() => store.createRule(db, { ruleSetId: id, type, text, agent, enabled }));
         const affected = allProjectIds();
         await persistChecked({ setIds: [id], projectIds: affected });
         await injectChecked(affected);
         return created;
       });
-      send(res, 201, {
-        rule: {
-          id: rule.id,
-          ruleSetId: rule.rule_set_id,
-          type: rule.type,
-          text: rule.text,
-          position: rule.position,
-          enabled: rule.enabled === 1,
-        },
-      });
+      send(res, 201, { rule: toApiRule(rule) });
       return;
     }
 
@@ -587,16 +590,7 @@ const main = async (): Promise<void> => {
       const id = decode(match[1]);
       const rule = store.getRule(db, id);
       if (!rule) throw new HttpError(404, 'not_found', 'No such rule.');
-      send(res, 200, {
-        rule: {
-          id: rule.id,
-          ruleSetId: rule.rule_set_id,
-          type: rule.type,
-          text: rule.text,
-          position: rule.position,
-          enabled: rule.enabled === 1,
-        },
-      });
+      send(res, 200, { rule: toApiRule(rule) });
       return;
     }
 
@@ -610,6 +604,7 @@ const main = async (): Promise<void> => {
       const text = optionalString(body.text, 'text', 20_000);
       if (text !== undefined && !text.trim()) throw new HttpError(400, 'invalid', 'text must not be empty.');
       const enabled = optionalBoolean(body.enabled, 'enabled');
+      const agent = optionalAgentList(body.agent, 'agent');
       const rule = await serial(async () => {
         const current = store.getRule(db, id);
         if (!current) throw new HttpError(404, 'not_found', 'No such rule.');
@@ -617,22 +612,14 @@ const main = async (): Promise<void> => {
         const updated = db.transaction(() => store.updateRule(db, id, {
           type,
           text: text === undefined ? undefined : text.trim(),
+          agent,
           enabled,
         }));
         await persistChecked({ setIds: [current.rule_set_id], projectIds: affected });
         await injectChecked(affected);
         return updated;
       });
-      send(res, 200, {
-        rule: rule ? {
-          id: rule.id,
-          ruleSetId: rule.rule_set_id,
-          type: rule.type,
-          text: rule.text,
-          position: rule.position,
-          enabled: rule.enabled === 1,
-        } : null,
-      });
+      send(res, 200, { rule: rule ? toApiRule(rule) : null });
       return;
     }
 

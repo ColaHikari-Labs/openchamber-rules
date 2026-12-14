@@ -1,6 +1,6 @@
 # Rules
 
-OpenChamber extension that gives a project's sessions standing rules: Required, Expected and Preferred. A panel manages rule sets; a host service composes them per project and writes the text where OpenChamber reads extension instructions, so every session in the project directory (and its worktrees) starts with the rules. A bundled OpenCode plugin adds the agent-scoped sets to the matching agent's system prompt.
+OpenChamber extension that gives a project's sessions standing rules: Required, Expected and Preferred. A panel manages rule sets; a host service composes them per project and writes the text where OpenChamber reads extension instructions, so every session in the project directory (and its worktrees) starts with the rules. A bundled OpenCode plugin adds the agent-scoped rules to the matching agent's system prompt.
 
 ## Install
 
@@ -28,10 +28,10 @@ The panel follows OpenChamber's locale: a `zh*` locale shows Chinese, anything e
 
 The all-agent text is written with `host.setInstructions(directory, text)` for the project root and every worktree of the project. OpenChamber adds it to the instructions of any session whose directory is at or below that directory.
 
-- Two channels: sets that name no agent are one shared text per project directory; sets that name agents go through the extension's OpenCode plugin, which appends each agent's text to that agent's system prompt. See [Agent-scoped rules](#agent-scoped-rules).
-- The all-agent text holds the project's private sets first, in their stored order, then every global set ordered by set id. Rules keep their position within a set.
+- Two channels: rules that resolve to no agent are one shared text per project directory; rules that resolve to agents go through the extension's OpenCode plugin, which appends each agent's text to that agent's system prompt. See [Agent-scoped rules](#agent-scoped-rules).
+- The all-agent text holds the project's rules from private sets first, in their stored order, then the rules of every global set ordered by set id. Rules keep their position within a set.
 - Type strength decides the budget order: **Required > Expected > Preferred**. The text lists all Required rules, then Expected, then Preferred. Rules inside a section keep their stored order (private sets first, then global sets by set id), so when two rules conflict the earlier one wins.
-- The budget is 4096 characters per text: the all-agent text and every agent's text each drop their own rules. When a rule does not fit, it and every later rule in that text are dropped; the panel lists the dropped rules per text and how full each budget is.
+- The budget is 4096 characters per text: the all-agent text and every agent's text each drop their own rules. A set is not atomic: its rules can be split across several texts by their own scope, and each text is capped on its own. When a rule does not fit, it and every later rule in that text are dropped; the panel lists the dropped rules per text and how full each budget is.
 - A rule is one text, flattened to a single paragraph before it reaches the agent.
 - A private set belongs to one project. A project may own several; they are read in the order shown in the panel. Every global set is read by every project, ordered by set id, with no per-project list to maintain.
 - Worktree directories get their own copy because the instruction lookup walks up the directory tree and a worktree outside the project root would not see the root's text. A worktree nested inside the project root gets no second copy: the root's text already covers it, so writing one there would repeat every rule in that worktree's sessions.
@@ -41,16 +41,16 @@ Changes in the panel are applied immediately. **Apply now** force-rewrites the t
 
 ## Agent-scoped rules
 
-A set may name one agent or several. Such a set never enters the instructions channel: the host cannot filter instructions by agent. It travels through an OpenCode plugin, which appends the text written for the request's agent to that request's system prompt. A rule has no agent of its own; it belongs to its set's scope.
+A set may name one agent or several, and a single rule inside it may name its own. The rule's list wins for that rule: it replaces the set's scope instead of intersecting it, so a rule may name an agent its set does not. A rule with no `agent` inherits the set's, which is the normal case; the field exists for exceptions. Rules that resolve to agents never enter the instructions channel: the host cannot filter instructions by agent. They travel through an OpenCode plugin, which appends the text written for the request's agent to that request's system prompt.
 
 The panel offers a picker instead of a text field: the built-ins, the agents from the user's and the project's OpenCode config, and names an existing set already uses. A name the list does not know can still be typed in and added, so an agent that is not declared anywhere stays scopeable. Leaving the picker empty keeps "every agent".
 
 - The manifest's `contributes.opencodePlugin` names the `plugin/` directory; OpenCode loads `plugin/index.js` with the extension. Its `session.hook('context')` handler appends the text once per request and leaves the request untouched when there is nothing to add.
-- The service writes the payload to `<package>/rules.json`, next to the bundled `service/main.js`. Global sets' agent texts sit under `*`; a project's private-set agent texts sit under each of that project's directories, keyed by agent name.
+- The service writes the payload to `<package>/rules.json`, next to the bundled `service/main.js`. Global rules' agent texts sit under `*`; a project's private-set agent texts sit under each of that project's directories, keyed by agent name.
 - The plugin takes the `*` entry plus every directory key covering the session, shallow to deep, picks the entry for the request's agent from each, and joins them. No file, bad JSON, a newer payload version or an unknown agent is a silent no-op, so a broken payload never breaks a chat.
 - `rules.json` is generated, not edited: it is gitignored and written atomically through a temp file in the same directory, and skipped when its content is unchanged. `OPENCHAMBER_RULES_PLUGIN_FILE` points both the writer and the plugin at another file.
 - The payload is refreshed by the same injection that writes the instructions, so a panel change or **Apply now** updates it too.
-- If the plugin did not load, agent-scoped sets do not reach any session; sets that name no agent still apply through the instructions channel. A missing agent set therefore points at the plugin or its payload before it points at the set.
+- If the plugin did not load, rules that resolve to an agent reach no session; rules that resolve to none still apply through the instructions channel. A missing agent rule therefore points at the plugin or its payload before it points at the YAML.
 
 ## Rules files
 
@@ -99,21 +99,26 @@ rules:
     text: Do not modify ../opencode; it is a separate repository. Change it there.
 ```
 
-A set can be scoped to one agent or several. Write `agent` next to `name`, not inside a rule:
+A set, or one rule inside it, can be scoped to one agent or several. On a set, `agent` sits next to `name`; on a rule, next to `type` and `text`, where it overrides the set for that rule:
 
 ```yaml
 version: 1
 name: Planning
-agent: [build, plan]
+agent: build
 rules:
   - type: required
     text: Write the plan before touching code.
+  - type: required
+    text: Sketch the migration steps before editing the schema.
+    agent: plan
 ```
+
+The first rule inherits `build`; the second goes to `plan` alone, even though the set never names it. A rule may also name an agent inside a set that names none, which isolates that one rule while the rest stay in the shared text.
 
 - `type` is one of `required`, `expected`, `preferred`.
 - `text` is required (1-20,000 characters) and is flattened to one paragraph. It is the whole rule; there is no separate title.
 - `enabled: false` keeps a rule in the file but drops it from the text.
-- `agent` is set-level and optional. It takes one agent name or a list of them, each matching `^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$`. Omitting it, or writing an empty list, means the whole set reaches every agent; naming agents excludes the set from the shared text and sends the whole set only to sessions running as one of them, through the plugin. A rule cannot name an agent.
+- `agent` is optional on a set and on a rule. It takes one agent name or a list of them, each matching `^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$`. On a set it is the default for every rule in it; on a rule it replaces the set's scope for that rule, and the two lists do not intersect, so a rule may name an agent its set does not. Omitting it, or writing an empty list, inherits: on a set that means every agent, on a rule the set's own scope. A rule whose effective list is empty joins the shared text; a rule whose effective list names agents reaches only sessions running as one of them, through the plugin.
 - Every global set is read by every project, ordered by set id. Private sets are always read first, in their own order.
 - `version` is `1`. Unknown fields and wrong types are rejected rather than silently ignored.
 - A global set is one file. Deleting the file deletes the set. The panel's set list is the global set files plus each project's own private YAML files.
@@ -157,7 +162,7 @@ All routes are served on `127.0.0.1` and require the `Authorization: Bearer` tok
 | POST | `/sets/:id/rules` | Add a rule. |
 | GET | `/rules/:id` | One rule. |
 | PUT | `/sets/:id/order` | Reorder rules (`ruleIds`). |
-| PATCH/DELETE | `/rules/:id` | Edit a rule; `enabled: false` keeps it but drops it from the text. |
+| PATCH/DELETE | `/rules/:id` | Edit a rule, including its own `agent`; `enabled: false` keeps it but drops it from the text. |
 | PUT | `/private-sets/order` | Reorder a project's private sets (`projectId`, `ruleSetIds`). |
 | GET | `/preview?projectId=` | The exact text that would be written, including each agent's text. |
 | POST | `/inject` | Write now, for one project or all. |

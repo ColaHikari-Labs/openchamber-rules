@@ -119,6 +119,8 @@ export type RuleRow = {
   rule_set_id: string;
   type: RuleType;
   text: string;
+  /** Comma-joined agent names; NULL when the rule inherits its set's scope. */
+  agent: string | null;
   position: number;
   enabled: number;
   created_at: number;
@@ -140,7 +142,7 @@ export type InjectionRow = {
  * injections with it. Every constraint holds for a caller that never touched
  * the panel.
  */
-const SCHEMA_VERSION = 8;
+const SCHEMA_VERSION = 9;
 
 const SCHEMA = `
 CREATE TABLE IF NOT EXISTS projects (
@@ -174,6 +176,7 @@ CREATE TABLE IF NOT EXISTS rules (
   rule_set_id TEXT NOT NULL REFERENCES rule_sets(id) ON DELETE CASCADE,
   type        TEXT NOT NULL CHECK (type IN ('required','expected','preferred')),
   text        TEXT NOT NULL CHECK (length(trim(text)) BETWEEN 1 AND 20000),
+  agent       TEXT,
   position    INTEGER NOT NULL,
   enabled     INTEGER NOT NULL DEFAULT 1 CHECK (enabled IN (0,1)),
   created_at  INTEGER NOT NULL,
@@ -226,14 +229,16 @@ const migrate = (db: SqlDb): void => {
   const setColumns = ruleSets
     ? db.all<{ name: string }>("SELECT name FROM pragma_table_info('rule_sets')")
     : [];
-  // The agent scope belongs to the set. A database that still carries
-  // `rules.agent`, or a set table without it, is rebuilt from the files.
+  // The agent scope belongs to both levels: a rule may override its set. A
+  // database from before rule-level scope (a v8 one) has no `rules.agent`, and
+  // one from before set-level scope has no `rule_sets.agent`; either is rebuilt
+  // from the files.
   const current = Boolean(
     rules
     && ruleSets
     && rules.sql.includes("'required'")
     && ruleColumns.some((column) => column.name === 'text')
-    && !ruleColumns.some((column) => column.name === 'agent')
+    && ruleColumns.some((column) => column.name === 'agent')
     && setColumns.some((column) => column.name === 'agent'),
   );
   if (current) {
@@ -450,7 +455,7 @@ export const deleteRuleSet = (db: SqlDb, id: string): boolean => {
 
 export const createRule = (
   db: SqlDb,
-  input: { ruleSetId: string; type: RuleType; text: string; enabled?: boolean; now?: number },
+  input: { ruleSetId: string; type: RuleType; text: string; agent?: string[]; enabled?: boolean; now?: number },
 ): RuleRow => {
   const now = nowMs(input.now);
   const id = createId('r_');
@@ -460,9 +465,19 @@ export const createRule = (
   );
   const position = (last?.position ?? -1) + 1;
   db.run(
-    `INSERT INTO rules (id, rule_set_id, type, text, position, enabled, created_at, updated_at)
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
-    [id, input.ruleSetId, input.type, input.text, position, input.enabled === false ? 0 : 1, now, now],
+    `INSERT INTO rules (id, rule_set_id, type, text, agent, position, enabled, created_at, updated_at)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    [
+      id,
+      input.ruleSetId,
+      input.type,
+      input.text,
+      agentColumn(input.agent ?? []),
+      position,
+      input.enabled === false ? 0 : 1,
+      now,
+      now,
+    ],
   );
   return getRule(db, id)!;
 };
@@ -482,15 +497,16 @@ export const listAllRules = (db: SqlDb): RuleRow[] => (
 export const updateRule = (
   db: SqlDb,
   id: string,
-  patch: { type?: RuleType; text?: string; enabled?: boolean; now?: number },
+  patch: { type?: RuleType; text?: string; agent?: string[]; enabled?: boolean; now?: number },
 ): RuleRow | null => {
   const current = getRule(db, id);
   if (!current) return null;
   db.run(
-    `UPDATE rules SET type = ?, text = ?, enabled = ?, updated_at = ? WHERE id = ?`,
+    `UPDATE rules SET type = ?, text = ?, agent = ?, enabled = ?, updated_at = ? WHERE id = ?`,
     [
       patch.type ?? current.type,
       patch.text ?? current.text,
+      patch.agent === undefined ? current.agent : agentColumn(patch.agent),
       patch.enabled === undefined ? current.enabled : patch.enabled ? 1 : 0,
       nowMs(patch.now),
       id,

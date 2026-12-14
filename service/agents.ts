@@ -248,9 +248,15 @@ export const listAgents = async (db: SqlDb, query: AgentQuery = {}): Promise<Api
   try {
     // rule_sets is rewritten from the files at the start of every request, so
     // it already holds names only the files declare. A set's scope must stay
-    // selectable even when no config names its agent.
+    // selectable even when no config names its agent, and a rule may name an
+    // agent its set does not, so both levels are offered.
     for (const set of store.listRuleSets(db)) {
       for (const name of agentList(set.agent)) {
+        if (AGENT_NAME_PATTERN.test(name)) add('used', { name });
+      }
+    }
+    for (const rule of store.listAllRules(db)) {
+      for (const name of agentList(rule.agent)) {
         if (AGENT_NAME_PATTERN.test(name)) add('used', { name });
       }
     }

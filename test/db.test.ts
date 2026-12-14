@@ -64,6 +64,23 @@ describe('the data model holds outside the panel', () => {
     expect(updateRuleSet(db, scoped.id, { agent: [] })?.agent).toBeNull();
   });
 
+  test('a rule keeps its own agents and inherits by default', () => {
+    const db = setup();
+    const set = createRuleSet(db, { name: 'Global', agent: ['build'], now: 2 });
+    const inherited = createRule(db, { ruleSetId: set.id, type: 'required', text: 'Inherits', now: 3 });
+    const scoped = createRule(db, {
+      ruleSetId: set.id, type: 'required', text: 'Overrides', agent: ['plan', 'build'], now: 4,
+    });
+    expect(inherited.agent).toBeNull();
+    expect(agentList(inherited.agent)).toEqual([]);
+    expect(scoped.agent).toBe('plan,build');
+    expect(agentList(scoped.agent)).toEqual(['plan', 'build']);
+    expect(updateRule(db, scoped.id, { agent: ['review'] })?.agent).toBe('review');
+    expect(updateRule(db, scoped.id, { text: 'Renamed' })?.agent).toBe('review');
+    expect(updateRule(db, scoped.id, { agent: [] })?.agent).toBeNull();
+    expect(listRules(db, set.id).map((rule) => rule.agent)).toEqual([null, null]);
+  });
+
   test('rule types are checked by the table', () => {
     const db = setup();
     const set = createRuleSet(db, { name: 'Global', now: 2 });
@@ -153,12 +170,53 @@ describe('opening the database', () => {
     first.close();
 
     const second = openDatabase(file);
-    expect(Number(second.get<{ user_version: number }>('PRAGMA user_version')?.user_version)).toBe(8);
+    expect(Number(second.get<{ user_version: number }>('PRAGMA user_version')?.user_version)).toBe(9);
     const ruleColumns = second.all<{ name: string }>("SELECT name FROM pragma_table_info('rules')").map((column) => column.name);
     expect(ruleColumns).toContain('text');
-    expect(ruleColumns).not.toContain('agent');
+    expect(ruleColumns).toContain('agent');
     expect(second.all<{ name: string }>("SELECT name FROM pragma_table_info('rule_sets')").map((column) => column.name)).toContain('agent');
     expect(second.all('SELECT * FROM rules')).toHaveLength(0);
+    expect(second.all('SELECT * FROM projects')).toHaveLength(0);
+    second.close();
+  });
+
+  test('a version 8 cache has a set agent but no rule agent and is rebuilt', () => {
+    const dir = mkdtempSync(path.join(os.tmpdir(), 'rules-db-'));
+    tempDirs.push(dir);
+    const file = path.join(dir, 'rules.db');
+    const first = openDatabase(file);
+    upsertProject(first, { id: 'p1', name: 'One', rootDirectory: '/work/one', now: 1 });
+    const set = createRuleSet(first, { name: 'Scoped', agent: ['plan'], now: 2 });
+    createRule(first, { ruleSetId: set.id, type: 'required', text: 'Old rule', now: 3 });
+    // The v8 shape: `rule_sets.agent` exists, `rules.agent` does not.
+    first.exec('DROP TABLE rules');
+    first.exec(`
+      CREATE TABLE rules (
+        id TEXT PRIMARY KEY,
+        rule_set_id TEXT NOT NULL REFERENCES rule_sets(id) ON DELETE CASCADE,
+        type TEXT NOT NULL CHECK (type IN ('required','expected','preferred')),
+        text TEXT NOT NULL CHECK (length(trim(text)) BETWEEN 1 AND 20000),
+        position INTEGER NOT NULL,
+        enabled INTEGER NOT NULL DEFAULT 1 CHECK (enabled IN (0,1)),
+        created_at INTEGER NOT NULL,
+        updated_at INTEGER NOT NULL
+      );
+    `);
+    first.run(
+      `INSERT INTO rules (id, rule_set_id, type, text, position, enabled, created_at, updated_at)
+       VALUES ('old', ?, 'required', 'Old rule', 0, 1, 3, 3)`,
+      [set.id],
+    );
+    first.exec('PRAGMA user_version = 8');
+    first.close();
+
+    const second = openDatabase(file);
+    expect(Number(second.get<{ user_version: number }>('PRAGMA user_version')?.user_version)).toBe(9);
+    const ruleColumns = second.all<{ name: string }>("SELECT name FROM pragma_table_info('rules')").map((column) => column.name);
+    expect(ruleColumns).toContain('agent');
+    // The cache is discarded, not migrated: the files rebuild it.
+    expect(second.all('SELECT * FROM rules')).toHaveLength(0);
+    expect(second.all('SELECT * FROM rule_sets')).toHaveLength(0);
     expect(second.all('SELECT * FROM projects')).toHaveLength(0);
     second.close();
   });
@@ -169,7 +227,7 @@ describe('opening the database', () => {
     const file = path.join(dir, 'rules.db');
     const first = openDatabase(file);
     first.exec('CREATE TABLE project_set_links (project_id TEXT NOT NULL, rule_set_id TEXT NOT NULL)');
-    // A missing rules table leaves no `rules.agent` column to contradict and no
+    // A missing rules table leaves no `rules.agent` column and no
     // `rule_sets.agent`, so the probe reads an old cache and rebuilds.
     first.exec('DROP TABLE rules');
     first.close();
@@ -190,7 +248,7 @@ describe('opening the database', () => {
     first.close();
 
     const second = openDatabase(file);
-    expect(Number(second.get<{ user_version: number }>('PRAGMA user_version')?.user_version)).toBe(8);
+    expect(Number(second.get<{ user_version: number }>('PRAGMA user_version')?.user_version)).toBe(9);
     second.close();
   });
 });

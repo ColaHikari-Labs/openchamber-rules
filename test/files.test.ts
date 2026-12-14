@@ -4,8 +4,9 @@ import os from 'node:os';
 import path from 'node:path';
 import { openDatabase } from '../service/db.ts';
 import * as store from '../service/db.ts';
+import { composePartition } from '../service/compose.ts';
 import { readProjectComposition, toApiRuleSet } from '../service/model.ts';
-import { privateSetFileId } from '../shared.ts';
+import { agentList, privateSetFileId } from '../shared.ts';
 import {
   getFileErrors,
   globalRulesBase,
@@ -400,24 +401,92 @@ rules:
     expect(text).toContain('text: One rule');
   });
 
-  test('a rule-level agent is refused and points at the set', async () => {
+  test('a rule-level agent is read and overrides the set', async () => {
+    const { project, data } = rootsState;
+    const db = openDatabase(path.join(data, 'rules.db'));
+    store.upsertProject(db, { id: 'p1', name: 'Demo', rootDirectory: project, now: 1 });
+    await mkdir(globalRulesDirectory(), { recursive: true });
+    const file = globalSetFile('override');
+    await writeFile(file, `version: 1
+name: Override
+agent: build
+rules:
+  - type: required
+    text: Plan reads this
+    agent: plan
+  - type: required
+    text: The set agents read this
+`, 'utf8');
+    const synced = await syncFiles(db);
+    expect(synced.errors).toEqual([]);
+
+    const rules = store.listRules(db, 'override');
+    expect(rules.map((rule) => [rule.text, agentList(rule.agent)])).toEqual([
+      ['Plan reads this', ['plan']],
+      ['The set agents read this', []],
+    ]);
+
+    const partition = composePartition(readProjectComposition(db, 'p1')!);
+    expect(partition.byAgent.get('plan')!.text).toContain('Plan reads this');
+    expect(partition.byAgent.get('plan')!.text).not.toContain('The set agents read this');
+    expect(partition.byAgent.get('build')!.text).toContain('The set agents read this');
+    expect(partition.byAgent.get('build')!.text).not.toContain('Plan reads this');
+    expect(partition.all.text).toBe('');
+  });
+
+  test('yaml to database to api to yaml keeps a rule agent', async () => {
     const { data } = rootsState;
     const db = openDatabase(path.join(data, 'rules.db'));
     await mkdir(globalRulesDirectory(), { recursive: true });
-    const file = globalSetFile('misplaced');
-    await writeFile(file, `version: 1
-name: Misplaced
+    await writeFile(globalSetFile('scoped-rule'), `version: 1
+name: Scoped rule
 rules:
   - type: required
     text: One rule
-    agent: plan
+    agent:
+      - plan
+      - build
 `, 'utf8');
-    const synced = await syncFiles(db);
-    expect(synced.changed).toBe(false);
-    expect(synced.errors).toHaveLength(1);
-    expect(synced.errors[0].file).toBe(file);
-    expect(synced.errors[0].message).toContain('agent belongs on the set');
-    expect(store.listRuleSets(db)).toEqual([]);
+    expect((await syncFiles(db)).errors).toEqual([]);
+
+    const stored = store.getRuleSet(db, 'scoped-rule')!;
+    expect(stored.agent).toBeNull();
+    const api = toApiRuleSet(db, stored, null);
+    expect(api.agent).toEqual([]);
+    expect(api.rules.map((rule) => rule.agent)).toEqual([['plan', 'build']]);
+    expect(api.rules[0].text).toBe('One rule');
+
+    store.updateRule(db, api.rules[0].id, { agent: api.rules[0].agent });
+    expect(await persistAllFiles(db)).toEqual([]);
+    const text = await readFile(globalSetFile('scoped-rule'), 'utf8');
+    expect(text).toContain('text: One rule');
+    expect(text).toContain('agent:');
+    expect(text).toContain('      - plan');
+    expect(text).toContain('      - build');
+    expect(store.listRules(db, 'scoped-rule').map((rule) => rule.agent)).toEqual(['plan,build']);
+  });
+
+  test('a rule whose only change is its agent gets a new id', async () => {
+    const { data } = rootsState;
+    const db = openDatabase(path.join(data, 'rules.db'));
+    const set = store.createRuleSet(db, { name: 'Stable', now: 1 });
+    const rule = store.createRule(db, { ruleSetId: set.id, type: 'required', text: 'Stable rule', now: 2 });
+    expect(rule.agent).toBeNull();
+    await persistAllFiles(db);
+    const file = globalSetFile('stable');
+
+    await writeFile(file, `${await readFile(file, 'utf8')}    agent: plan
+`, 'utf8');
+    expect((await syncFiles(db)).errors).toEqual([]);
+    const scoped = store.listRules(db, 'stable');
+    expect(scoped.map((item) => [item.text, item.agent])).toEqual([['Stable rule', 'plan']]);
+    expect(scoped[0].id).not.toBe(rule.id);
+
+    await writeFile(file, `${(await readFile(file, 'utf8')).replace('agent: plan', 'agent: build')}`, 'utf8');
+    expect((await syncFiles(db)).errors).toEqual([]);
+    const rescoped = store.listRules(db, 'stable');
+    expect(rescoped.map((item) => item.agent)).toEqual(['build']);
+    expect(rescoped[0].id).not.toBe(scoped[0].id);
   });
 
   test('an agent that is not a plain name is refused with the file reported', async () => {

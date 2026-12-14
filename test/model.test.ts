@@ -7,7 +7,9 @@ import {
   createRule,
   createRuleSet,
   getInjection,
+  getRule,
   saveInjection,
+  updateRule,
   upsertDirectory,
   upsertProject,
 } from '../service/db.ts';
@@ -196,6 +198,92 @@ describe('injection', () => {
     expect(calls[0].text).not.toContain('Only plan reads this');
     expect(report?.chars).toBe(calls[0].text.length);
     expect(previewProject(db, 'p1')?.text).not.toContain('Only plan reads this');
+  });
+
+  test('a rule-level agent overrides its set in the preview and the payload', async () => {
+    const db = openDatabase(':memory:');
+    const root = tempDir();
+    upsertProject(db, { id: 'p1', name: 'One', rootDirectory: root, now: 1 });
+    upsertDirectory(db, root, 'p1', 'root', 1);
+    const scoped = createRuleSet(db, { name: 'Scoped', projectId: 'p1', agent: ['build'], now: 2 });
+    createRule(db, { ruleSetId: scoped.id, type: 'required', text: 'The set agents read this', now: 3 });
+    createRule(db, { ruleSetId: scoped.id, type: 'required', text: 'Only plan reads this', agent: ['plan'], now: 4 });
+    const { host, calls } = fakeHost();
+
+    await injectProject(db, host, 'p1');
+    // Neither rule reaches every agent, so the instructions channel stays empty
+    // and the plugin payload carries both texts.
+    expect(calls).toHaveLength(0);
+
+    const preview = previewProject(db, 'p1')!;
+    expect(preview.text).toBe('');
+    expect(preview.agents.map((entry) => entry.agent)).toEqual(['build', 'plan']);
+    const build = preview.agents.find((entry) => entry.agent === 'build')!;
+    const plan = preview.agents.find((entry) => entry.agent === 'plan')!;
+    expect(build.text).toContain('The set agents read this');
+    expect(build.text).not.toContain('Only plan reads this');
+    expect(plan.text).toContain('Only plan reads this');
+    expect(plan.text).not.toContain('The set agents read this');
+
+    const payload = JSON.parse(readFileSync(payloadFile, 'utf8'));
+    expect(payload[root].plan).toContain('Only plan reads this');
+    expect(payload[root].plan).not.toContain('The set agents read this');
+    expect(payload[root].build).toContain('The set agents read this');
+    expect(payload[root].build).not.toContain('Only plan reads this');
+  });
+
+  test('a rule-level agent leaves an unscoped set and appears only in its own text', async () => {
+    const db = openDatabase(':memory:');
+    const root = tempDir();
+    upsertProject(db, { id: 'p1', name: 'One', rootDirectory: root, now: 1 });
+    upsertDirectory(db, root, 'p1', 'root', 1);
+    const plain = createRuleSet(db, { name: 'Plain', now: 2 });
+    createRule(db, { ruleSetId: plain.id, type: 'required', text: 'Every agent reads this', now: 3 });
+    createRule(db, { ruleSetId: plain.id, type: 'required', text: 'Only plan reads this', agent: ['plan'], now: 4 });
+    const { host, calls } = fakeHost();
+
+    await injectProject(db, host, 'p1');
+    expect(calls[0].text).toContain('Every agent reads this');
+    expect(calls[0].text).not.toContain('Only plan reads this');
+    expect(previewProject(db, 'p1')?.text).not.toContain('Only plan reads this');
+    const plan = previewProject(db, 'p1')!.agents.find((entry) => entry.agent === 'plan')!;
+    expect(plan.text).toContain('Only plan reads this');
+    expect(plan.text).not.toContain('Every agent reads this');
+
+    const payload = JSON.parse(readFileSync(payloadFile, 'utf8'));
+    expect(payload['*'].plan).toContain('Only plan reads this');
+    expect(payload['*'].plan).not.toContain('Every agent reads this');
+    expect(Object.keys(payload['*'])).toEqual(['plan']);
+  });
+
+  test('clearing a rule-level agent puts the rule back under its set', async () => {
+    const db = openDatabase(':memory:');
+    const root = tempDir();
+    upsertProject(db, { id: 'p1', name: 'One', rootDirectory: root, now: 1 });
+    upsertDirectory(db, root, 'p1', 'root', 1);
+    const scoped = createRuleSet(db, { name: 'Scoped', projectId: 'p1', agent: ['build'], now: 2 });
+    const rule = createRule(db, {
+      ruleSetId: scoped.id,
+      type: 'required',
+      text: 'Follow the set',
+      agent: ['plan'],
+      now: 3,
+    });
+
+    const before = previewProject(db, 'p1')!;
+    expect(before.agents.map((entry) => entry.agent)).toEqual(['build', 'plan']);
+    expect(before.agents.find((entry) => entry.agent === 'build')!.text).not.toContain('Follow the set');
+
+    // `[]` is the wire form of "no override": PATCH hands it to
+    // store.updateRule, which stores NULL, the same as never having one.
+    const cleared = updateRule(db, rule.id, { agent: [], now: 4 })!;
+    expect(cleared.agent).toBeNull();
+    expect(getRule(db, rule.id)!.agent).toBeNull();
+
+    const after = previewProject(db, 'p1')!;
+    expect(after.agents.map((entry) => entry.agent)).toEqual(['build']);
+    expect(after.agents[0].text).toContain('Follow the set');
+    expect(after.text).toBe('');
   });
 
   test('the preview reports each agent text and its own budget drops', async () => {

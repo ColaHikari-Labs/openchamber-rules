@@ -2,12 +2,13 @@ import { describe, expect, test } from 'bun:test';
 import { composePartition, composeRules, INSTRUCTIONS_BUDGET, ruleText, textHash, type ComposeSet } from '../service/compose.ts';
 import type { RuleType } from '../shared.ts';
 
-const rule = (id: string, type: RuleType, text: string) => ({
+const rule = (id: string, type: RuleType, text: string, agent: string[] = []) => ({
   id,
   ruleSetId: `set-${id}`,
   ruleSetName: `Set ${id}`,
   type,
   text,
+  agent,
 });
 
 const set = (
@@ -184,5 +185,79 @@ describe('composition per agent', () => {
     ]);
     expect(partition.byAgent.get('plan')!.dropped).toEqual([]);
     expect(partition.byAgent.get('build')!.dropped.length).toBeGreaterThan(0);
+  });
+});
+
+describe('composition with a rule-level agent override', () => {
+  test('a rule override wins over its set and does not reach the set agents', () => {
+    const partition = composePartition([
+      set('scoped', [
+        rule('one', 'required', 'Build reads this'),
+        rule('two', 'required', 'Plan reads this', ['plan']),
+      ], 'global', ['build']),
+    ]);
+    const build = partition.byAgent.get('build')!.text;
+    const plan = partition.byAgent.get('plan')!.text;
+    expect(build).toContain('Build reads this');
+    expect(build).not.toContain('Plan reads this');
+    expect(plan).toContain('Plan reads this');
+    expect(plan).not.toContain('Build reads this');
+    expect(partition.all.text).toBe('');
+  });
+
+  test('a rule without its own agent inherits the set scope', () => {
+    const partition = composePartition([
+      set('scoped', [
+        rule('one', 'required', 'Inherited rule'),
+        rule('two', 'expected', 'Second inherited rule'),
+      ], 'private', ['plan', 'build']),
+    ]);
+    for (const agent of ['plan', 'build']) {
+      const text = partition.byAgent.get(agent)!.text;
+      expect(text).toContain('Inherited rule');
+      expect(text).toContain('Second inherited rule');
+    }
+    expect(partition.all.text).toBe('');
+  });
+
+  test('a rule in an unscoped set leaves the all-agent text for its own agent', () => {
+    const partition = composePartition([
+      set('plain', [
+        rule('shared', 'required', 'Every agent reads this'),
+        rule('scoped', 'required', 'Only plan reads this', ['plan']),
+      ]),
+    ]);
+    expect(partition.all.text).toContain('Every agent reads this');
+    expect(partition.all.text).not.toContain('Only plan reads this');
+    expect(partition.byAgent.get('plan')!.text).toContain('Only plan reads this');
+    expect(partition.byAgent.get('plan')!.text).not.toContain('Every agent reads this');
+  });
+
+  test('a rule may name an agent list of its own and lands in each of those texts', () => {
+    const partition = composePartition([
+      set('plain', [rule('both', 'required', 'Build and plan read this', ['build', 'plan'])], 'private', ['build']),
+    ]);
+    expect(partition.byAgent.get('build')!.text).toContain('Build and plan read this');
+    expect(partition.byAgent.get('plan')!.text).toContain('Build and plan read this');
+    expect(partition.all.text).toBe('');
+  });
+
+  test('drops stay per text and name the rule that does not fit there', () => {
+    const many = Array.from({ length: 20 }, (_, index) => (
+      rule(`p${index}`, 'preferred', `Preferred ${index} ${'x'.repeat(300)}`)
+    ));
+    const partition = composePartition([
+      set('long', many, 'private', ['plan']),
+      // In build's text this rule fits; in plan's it sits after the long list
+      // and is pushed out, so the drop has to name it there.
+      set('scoped', [rule('moved', 'preferred', 'Moved rule', ['plan', 'build'])], 'private', ['build']),
+    ]);
+    expect(partition.byAgent.get('build')!.dropped).toEqual([]);
+    expect(partition.byAgent.get('build')!.text).toContain('Moved rule');
+    const plan = partition.byAgent.get('plan')!;
+    expect(plan.chars).toBeLessThanOrEqual(INSTRUCTIONS_BUDGET);
+    expect(plan.dropped.map((entry) => entry.ruleId)).toContain('moved');
+    expect(plan.dropped.every((entry) => entry.ruleId === 'moved' || entry.ruleId.startsWith('p'))).toBe(true);
+    expect(plan.dropped.find((entry) => entry.ruleId === 'moved')?.ruleSetName).toBe('Set moved');
   });
 });

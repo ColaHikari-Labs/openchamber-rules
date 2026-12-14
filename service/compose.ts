@@ -20,6 +20,8 @@ export type ComposeRule = {
   ruleSetName: string;
   type: RuleType;
   text: string;
+  /** The agents this rule names itself; empty when it inherits its set's scope. */
+  agent: string[];
 };
 
 /** A set as the project reads it: private sets first, then every global set by id. */
@@ -108,29 +110,50 @@ export const composeRules = (sets: ComposeSet[], budget: number = INSTRUCTIONS_B
 };
 
 export type ComposePartition = {
-  /** Sets that name no agent; they reach every session through the instructions channel. */
+  /** Rules that name no effective agent; they reach every session through the instructions channel. */
   all: ComposeResult;
-  /** agent -> every set that names that agent. A set may appear in several texts. */
+  /** agent -> every rule whose effective agents name it. A rule may appear in several texts. */
   byAgent: Map<string, ComposeResult>;
 };
 
 /**
+ * A rule's own agent wins; only a rule that names none inherits the set's.
+ * A rule may therefore name an agent its set does not, and a rule inside a
+ * scoped set may leave that scope.
+ */
+export const effectiveAgents = (rule: ComposeRule, set: ComposeSet): string[] => (
+  rule.agent.length > 0 ? rule.agent : set.agent
+);
+
+/**
  * Splits a composition into the agent-less text and one text per named agent.
- * The split is per set, not per rule: a set that names no agent is in `all` only,
- * and a set that names agents is in those agents' texts only, whole. Nothing is
- * injected twice, and one agent's long list cannot push another's rules out.
+ * The split is per rule, not per set: each rule lands in the text of its
+ * effective agents, so one set can feed several texts and a set-wide scope is
+ * only the rule default. Each rule is in `all` or in named texts, never both,
+ * and one agent's long list cannot push another's rules out.
  */
 export const composePartition = (sets: ComposeSet[], budget: number = INSTRUCTIONS_BUDGET): ComposePartition => {
   const plainSets: ComposeSet[] = [];
   const namedSets = new Map<string, ComposeSet[]>();
   for (const set of sets) {
-    if (set.agent.length === 0) {
-      plainSets.push(set);
-      continue;
+    const plainRules: ComposeRule[] = [];
+    const rulesByAgent = new Map<string, ComposeRule[]>();
+    for (const rule of set.rules) {
+      const agents = effectiveAgents(rule, set);
+      if (agents.length === 0) {
+        plainRules.push(rule);
+        continue;
+      }
+      for (const agent of agents) {
+        const agentRules = rulesByAgent.get(agent) ?? [];
+        agentRules.push(rule);
+        rulesByAgent.set(agent, agentRules);
+      }
     }
-    for (const agent of set.agent) {
+    if (plainRules.length > 0) plainSets.push({ ...set, rules: plainRules });
+    for (const [agent, rules] of rulesByAgent) {
       const agentSets = namedSets.get(agent) ?? [];
-      agentSets.push(set);
+      agentSets.push({ ...set, rules });
       namedSets.set(agent, agentSets);
     }
   }

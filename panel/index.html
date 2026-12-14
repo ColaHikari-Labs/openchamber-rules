@@ -429,7 +429,8 @@
         min-width: 0;
       }
       .rule-off .type,
-      .rule-off .rule-text {
+      .rule-off .rule-text,
+      .rule-off .rule-agent {
         opacity: 0.55;
       }
       .type {
@@ -456,6 +457,20 @@
         font-weight: 500;
         line-height: 1.5;
         overflow-wrap: anywhere;
+      }
+      /* Same pill as the picker's chips; it marks a rule that overrides its set. */
+      .rule-agent {
+        flex: none;
+        max-width: 34%;
+        padding: 1px 8px;
+        border-radius: 999px;
+        background: var(--oc-muted-surface);
+        color: var(--oc-muted);
+        font-size: 0.6875rem;
+        line-height: 1.6;
+        overflow: hidden;
+        text-overflow: ellipsis;
+        white-space: nowrap;
       }
       .rule-tools {
         display: flex;

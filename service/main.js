@@ -7371,7 +7371,7 @@ var loadOpener = () => {
   } catch {}
   return opener;
 };
-var SCHEMA_VERSION = 8;
+var SCHEMA_VERSION = 9;
 var SCHEMA = `
 CREATE TABLE IF NOT EXISTS projects (
   id             TEXT PRIMARY KEY,
@@ -7404,6 +7404,7 @@ CREATE TABLE IF NOT EXISTS rules (
   rule_set_id TEXT NOT NULL REFERENCES rule_sets(id) ON DELETE CASCADE,
   type        TEXT NOT NULL CHECK (type IN ('required','expected','preferred')),
   text        TEXT NOT NULL CHECK (length(trim(text)) BETWEEN 1 AND 20000),
+  agent       TEXT,
   position    INTEGER NOT NULL,
   enabled     INTEGER NOT NULL DEFAULT 1 CHECK (enabled IN (0,1)),
   created_at  INTEGER NOT NULL,
@@ -7436,7 +7437,7 @@ var migrate = (db) => {
   const ruleSets = db.get("SELECT name, sql FROM sqlite_master WHERE type = 'table' AND name = 'rule_sets'");
   const ruleColumns = rules ? db.all("SELECT name FROM pragma_table_info('rules')") : [];
   const setColumns = ruleSets ? db.all("SELECT name FROM pragma_table_info('rule_sets')") : [];
-  const current = Boolean(rules && ruleSets && rules.sql.includes("'required'") && ruleColumns.some((column) => column.name === "text") && !ruleColumns.some((column) => column.name === "agent") && setColumns.some((column) => column.name === "agent"));
+  const current = Boolean(rules && ruleSets && rules.sql.includes("'required'") && ruleColumns.some((column) => column.name === "text") && ruleColumns.some((column) => column.name === "agent") && setColumns.some((column) => column.name === "agent"));
   if (current) {
     if (version !== SCHEMA_VERSION)
       db.exec(`PRAGMA user_version = ${SCHEMA_VERSION}`);
@@ -7570,19 +7571,31 @@ var createRule = (db, input) => {
   const id = createId("r_");
   const last = db.get("SELECT MAX(position) AS position FROM rules WHERE rule_set_id = ?", [input.ruleSetId]);
   const position = (last?.position ?? -1) + 1;
-  db.run(`INSERT INTO rules (id, rule_set_id, type, text, position, enabled, created_at, updated_at)
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?)`, [id, input.ruleSetId, input.type, input.text, position, input.enabled === false ? 0 : 1, now, now]);
+  db.run(`INSERT INTO rules (id, rule_set_id, type, text, agent, position, enabled, created_at, updated_at)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`, [
+    id,
+    input.ruleSetId,
+    input.type,
+    input.text,
+    agentColumn(input.agent ?? []),
+    position,
+    input.enabled === false ? 0 : 1,
+    now,
+    now
+  ]);
   return getRule(db, id);
 };
 var getRule = (db, id) => db.get("SELECT * FROM rules WHERE id = ?", [id]);
 var listRules = (db, ruleSetId) => db.all("SELECT * FROM rules WHERE rule_set_id = ? ORDER BY position, id", [ruleSetId]);
+var listAllRules = (db) => db.all("SELECT * FROM rules ORDER BY rule_set_id, position, id");
 var updateRule = (db, id, patch) => {
   const current = getRule(db, id);
   if (!current)
     return null;
-  db.run(`UPDATE rules SET type = ?, text = ?, enabled = ?, updated_at = ? WHERE id = ?`, [
+  db.run(`UPDATE rules SET type = ?, text = ?, agent = ?, enabled = ?, updated_at = ? WHERE id = ?`, [
     patch.type ?? current.type,
     patch.text ?? current.text,
+    patch.agent === undefined ? current.agent : agentColumn(patch.agent),
     patch.enabled === undefined ? current.enabled : patch.enabled ? 1 : 0,
     nowMs(patch.now),
     id
@@ -7822,6 +7835,12 @@ var listAgents = async (db, query = {}) => {
           add("used", { name });
       }
     }
+    for (const rule of listAllRules(db)) {
+      for (const name of agentList(rule.agent)) {
+        if (AGENT_NAME_PATTERN.test(name))
+          add("used", { name });
+      }
+    }
   } catch {}
   return [...found.values()].sort((a, b) => SOURCE_RANK[a.source] - SOURCE_RANK[b.source] || a.name.localeCompare(b.name, "en")).slice(0, MAX_AGENTS);
 };
@@ -7887,17 +7906,30 @@ ${sections.join(`
   const finalText = kept === 0 ? "" : text;
   return { text: finalText, chars: finalText.length, hash: textHash(finalText), kept, dropped };
 };
+var effectiveAgents = (rule, set) => rule.agent.length > 0 ? rule.agent : set.agent;
 var composePartition = (sets, budget = INSTRUCTIONS_BUDGET) => {
   const plainSets = [];
   const namedSets = new Map;
   for (const set of sets) {
-    if (set.agent.length === 0) {
-      plainSets.push(set);
-      continue;
+    const plainRules = [];
+    const rulesByAgent = new Map;
+    for (const rule of set.rules) {
+      const agents = effectiveAgents(rule, set);
+      if (agents.length === 0) {
+        plainRules.push(rule);
+        continue;
+      }
+      for (const agent of agents) {
+        const agentRules = rulesByAgent.get(agent) ?? [];
+        agentRules.push(rule);
+        rulesByAgent.set(agent, agentRules);
+      }
     }
-    for (const agent of set.agent) {
+    if (plainRules.length > 0)
+      plainSets.push({ ...set, rules: plainRules });
+    for (const [agent, rules] of rulesByAgent) {
       const agentSets = namedSets.get(agent) ?? [];
-      agentSets.push(set);
+      agentSets.push({ ...set, rules });
       namedSets.set(agent, agentSets);
     }
   }
@@ -7996,7 +8028,8 @@ var addComposeSet = (db, sets, set) => {
       ruleSetId: set.id,
       ruleSetName: set.name,
       type: rule.type,
-      text: rule.text
+      text: rule.text,
+      agent: agentList(rule.agent)
     }))
   });
 };
@@ -8029,17 +8062,22 @@ var previewProject = (db, projectId) => {
   const privateSets = sets.filter((set) => set.scope === "private");
   const globalAgents = composePartition(globalSets).byAgent;
   const privateAgents = composePartition(privateSets).byAgent;
+  const scopedTo = (scoped, agent) => scoped.map((set) => ({ ...set, rules: set.rules.filter((rule) => effectiveAgents(rule, set).includes(agent)) })).filter((set) => set.rules.length > 0);
   const partOf = (byAgent, scope, agent) => {
     const scoped = scope === "global" ? globalSets : privateSets;
     return {
       scope,
-      result: byAgent.get(agent) ?? composeRules(scoped.filter((set) => set.agent.includes(agent)), INSTRUCTIONS_BUDGET)
+      result: byAgent.get(agent) ?? composeRules(scopedTo(scoped, agent), INSTRUCTIONS_BUDGET)
     };
   };
   const agentNames = new Set;
-  for (const set of sets)
+  for (const set of sets) {
     for (const agent of set.agent)
       agentNames.add(agent);
+    for (const rule of set.rules)
+      for (const agent of effectiveAgents(rule, set))
+        agentNames.add(agent);
+  }
   const agents = [...agentNames].sort((a, b) => a.localeCompare(b)).map((agent) => {
     const both = [partOf(globalAgents, "global", agent), partOf(privateAgents, "private", agent)];
     const parts = both.filter((part) => part.result.chars > 0);
@@ -8085,7 +8123,8 @@ var toApiRuleSet = (db, set, projectName) => ({
     type: rule.type,
     text: rule.text,
     position: rule.position,
-    enabled: rule.enabled === 1
+    enabled: rule.enabled === 1,
+    agent: agentList(rule.agent)
   }))
 });
 var toApiProject = (db, project) => {
@@ -8414,7 +8453,7 @@ var agentField = (value, file, where, errors) => {
   }
   return agents;
 };
-var RULE_KEYS = ["type", "text", "enabled"];
+var RULE_KEYS = ["type", "text", "enabled", "agent"];
 var parseRules = (value, file, where, errors) => {
   if (value === undefined || value === null)
     return [];
@@ -8431,13 +8470,7 @@ var parseRules = (value, file, where, errors) => {
       errors.push(errorAt(file, at, "must be an object"));
       return;
     }
-    for (const key of Object.keys(entry)) {
-      if (key === "agent") {
-        errors.push(errorAt(file, at, "agent belongs on the set, not on a rule: move it next to rules"));
-      } else if (!RULE_KEYS.includes(key)) {
-        errors.push(errorAt(file, at, `unknown field "${key}"`));
-      }
-    }
+    checkKeys(entry, RULE_KEYS, file, at, errors);
     if (!isRuleType(entry.type)) {
       errors.push(errorAt(file, at, `type must be one of ${RULE_TYPES.join(", ")}`));
       return;
@@ -8451,6 +8484,9 @@ var parseRules = (value, file, where, errors) => {
       errors.push(errorAt(file, at, "text must be at most 20,000 characters"));
       return;
     }
+    const agent = agentField(entry.agent, file, at, errors);
+    if (agent === null)
+      return;
     let enabled = true;
     if (entry.enabled !== undefined) {
       if (typeof entry.enabled !== "boolean") {
@@ -8459,7 +8495,7 @@ var parseRules = (value, file, where, errors) => {
       }
       enabled = entry.enabled;
     }
-    rules.push({ type: entry.type, text, enabled });
+    rules.push({ type: entry.type, text, agent, enabled });
   });
   return rules;
 };
@@ -8615,6 +8651,7 @@ var syncFiles = async (db, now = Date.now()) => {
         rules: listRules(db, set.id).map((rule) => ({
           type: rule.type,
           text: rule.text,
+          agent: agentList(rule.agent),
           enabled: rule.enabled === 1
         }))
       }));
@@ -8665,11 +8702,21 @@ var syncFiles = async (db, now = Date.now()) => {
            VALUES (?, ?, ?, ?, ?, ?, ?, ?)`, [set.id, set.name, set.description, agentColumn(set.agent), projectId, position, now, now]);
         const existing = (oldRules.get(set.id) ?? []).filter((rule) => !usedOldIds.has(rule.id));
         set.rules.forEach((rule, position) => {
-          const same = existing.find((old) => old.type === rule.type && old.text === rule.text && old.enabled === (rule.enabled ? 1 : 0) && !usedOldIds.has(old.id));
+          const same = existing.find((old) => old.type === rule.type && old.text === rule.text && old.agent === agentColumn(rule.agent) && old.enabled === (rule.enabled ? 1 : 0) && !usedOldIds.has(old.id));
           const ruleId = same?.id ?? `r_${randomUUID2()}`;
           usedOldIds.add(ruleId);
-          db.run(`INSERT INTO rules (id, rule_set_id, type, text, position, enabled, created_at, updated_at)
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?)`, [ruleId, set.id, rule.type, rule.text, position, rule.enabled ? 1 : 0, now, now]);
+          db.run(`INSERT INTO rules (id, rule_set_id, type, text, agent, position, enabled, created_at, updated_at)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`, [
+            ruleId,
+            set.id,
+            rule.type,
+            rule.text,
+            agentColumn(rule.agent),
+            position,
+            rule.enabled ? 1 : 0,
+            now,
+            now
+          ]);
         });
       };
       for (const set of globals)
@@ -8710,15 +8757,17 @@ var directoryExists = async (directory) => {
   const stat = await fs2.stat(directory).catch(() => null);
   return Boolean(stat?.isDirectory());
 };
+var agentObject = (agent) => agent.length === 0 ? {} : { agent: agent.length === 1 ? agent[0] : agent };
 var ruleObject = (rule) => ({
   type: rule.type,
   text: rule.text,
-  ...rule.enabled ? {} : { enabled: false }
+  ...rule.enabled ? {} : { enabled: false },
+  ...agentObject(rule.agent)
 });
-var agentObject = (agent) => agent.length === 0 ? {} : { agent: agent.length === 1 ? agent[0] : agent };
 var rulesFor = (db, setId) => listRules(db, setId).map((rule) => ({
   type: rule.type,
   text: rule.text,
+  agent: agentList(rule.agent),
   enabled: rule.enabled === 1
 }));
 var setObject = (db, setId, name, description, agent) => ({
@@ -8945,6 +8994,15 @@ var requireSet = (db, ruleSetId) => {
     throw new HttpError(404, "not_found", "No such rule set.");
   return set;
 };
+var toApiRule = (rule) => ({
+  id: rule.id,
+  ruleSetId: rule.rule_set_id,
+  type: rule.type,
+  text: rule.text,
+  position: rule.position,
+  enabled: rule.enabled === 1,
+  agent: agentList(rule.agent)
+});
 var isCheckViolation = (error) => /CHECK constraint failed/i.test(error instanceof Error ? error.message : String(error));
 var isForeignKeyViolation = (error) => /FOREIGN KEY constraint failed/i.test(error instanceof Error ? error.message : String(error));
 var decode = (value) => decodeURIComponent(value);
@@ -9295,24 +9353,16 @@ var main = async () => {
         throw new HttpError(400, "invalid", `type must be one of ${RULE_TYPES.join(", ")}.`);
       const text = requireString(body.text, "text", 20000);
       const enabled = optionalBoolean(body.enabled, "enabled") ?? true;
+      const agent = optionalAgentList(body.agent, "agent");
       const rule = await serial(async () => {
         requireSet(db, id);
-        const created = db.transaction(() => createRule(db, { ruleSetId: id, type, text, enabled }));
+        const created = db.transaction(() => createRule(db, { ruleSetId: id, type, text, agent, enabled }));
         const affected = allProjectIds();
         await persistChecked({ setIds: [id], projectIds: affected });
         await injectChecked(affected);
         return created;
       });
-      send(res, 201, {
-        rule: {
-          id: rule.id,
-          ruleSetId: rule.rule_set_id,
-          type: rule.type,
-          text: rule.text,
-          position: rule.position,
-          enabled: rule.enabled === 1
-        }
-      });
+      send(res, 201, { rule: toApiRule(rule) });
       return;
     }
     match = pathname.match(/^\/sets\/([^/]+)\/order$/);
@@ -9340,16 +9390,7 @@ var main = async () => {
       const rule = getRule(db, id);
       if (!rule)
         throw new HttpError(404, "not_found", "No such rule.");
-      send(res, 200, {
-        rule: {
-          id: rule.id,
-          ruleSetId: rule.rule_set_id,
-          type: rule.type,
-          text: rule.text,
-          position: rule.position,
-          enabled: rule.enabled === 1
-        }
-      });
+      send(res, 200, { rule: toApiRule(rule) });
       return;
     }
     if (method === "PATCH" && match) {
@@ -9363,6 +9404,7 @@ var main = async () => {
       if (text !== undefined && !text.trim())
         throw new HttpError(400, "invalid", "text must not be empty.");
       const enabled = optionalBoolean(body.enabled, "enabled");
+      const agent = optionalAgentList(body.agent, "agent");
       const rule = await serial(async () => {
         const current = getRule(db, id);
         if (!current)
@@ -9371,22 +9413,14 @@ var main = async () => {
         const updated = db.transaction(() => updateRule(db, id, {
           type,
           text: text === undefined ? undefined : text.trim(),
+          agent,
           enabled
         }));
         await persistChecked({ setIds: [current.rule_set_id], projectIds: affected });
         await injectChecked(affected);
         return updated;
       });
-      send(res, 200, {
-        rule: rule ? {
-          id: rule.id,
-          ruleSetId: rule.rule_set_id,
-          type: rule.type,
-          text: rule.text,
-          position: rule.position,
-          enabled: rule.enabled === 1
-        } : null
-      });
+      send(res, 200, { rule: rule ? toApiRule(rule) : null });
       return;
     }
     if (method === "DELETE" && match) {

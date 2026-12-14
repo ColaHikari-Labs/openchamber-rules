@@ -51,6 +51,8 @@ export const projectSetFile = (projectRoot: string, fileId: string): string => (
 type FileRule = {
   type: RuleType;
   text: string;
+  /** Empty when the rule inherits the set's agent scope. */
+  agent: string[];
   enabled: boolean;
 };
 
@@ -199,7 +201,7 @@ const agentField = (value: unknown, file: string, where: string, errors: ApiFile
   return agents;
 };
 
-const RULE_KEYS = ['type', 'text', 'enabled'];
+const RULE_KEYS = ['type', 'text', 'enabled', 'agent'];
 
 const parseRules = (value: unknown, file: string, where: string, errors: ApiFileError[]): FileRule[] => {
   if (value === undefined || value === null) return [];
@@ -215,15 +217,9 @@ const parseRules = (value: unknown, file: string, where: string, errors: ApiFile
       errors.push(errorAt(file, at, 'must be an object'));
       return;
     }
-    // A set owns its agent scope. A rule has none, so a stale field is named
-    // instead of being read as an unknown key.
-    for (const key of Object.keys(entry)) {
-      if (key === 'agent') {
-        errors.push(errorAt(file, at, 'agent belongs on the set, not on a rule: move it next to rules'));
-      } else if (!RULE_KEYS.includes(key)) {
-        errors.push(errorAt(file, at, `unknown field "${key}"`));
-      }
-    }
+    // A rule may narrow or widen its set: `agent` here overrides the set's
+    // scope for this one rule, and an empty value inherits the set.
+    checkKeys(entry, RULE_KEYS, file, at, errors);
     if (!isRuleType(entry.type)) {
       errors.push(errorAt(file, at, `type must be one of ${RULE_TYPES.join(', ')}`));
       return;
@@ -237,6 +233,8 @@ const parseRules = (value: unknown, file: string, where: string, errors: ApiFile
       errors.push(errorAt(file, at, 'text must be at most 20,000 characters'));
       return;
     }
+    const agent = agentField(entry.agent, file, at, errors);
+    if (agent === null) return;
     let enabled = true;
     if (entry.enabled !== undefined) {
       if (typeof entry.enabled !== 'boolean') {
@@ -245,7 +243,7 @@ const parseRules = (value: unknown, file: string, where: string, errors: ApiFile
       }
       enabled = entry.enabled;
     }
-    rules.push({ type: entry.type, text, enabled });
+    rules.push({ type: entry.type, text, agent, enabled });
   });
   return rules;
 };
@@ -416,6 +414,7 @@ export const syncFiles = async (db: SqlDb, now = Date.now()): Promise<{ changed:
         rules: listRules(db, set.id).map((rule) => ({
           type: rule.type,
           text: rule.text,
+          agent: agentList(rule.agent),
           enabled: rule.enabled === 1,
         })),
       }));
@@ -453,7 +452,7 @@ export const syncFiles = async (db: SqlDb, now = Date.now()): Promise<{ changed:
   // Keep the id of a rule whose content did not change. Positional ids would
   // let a panel edit or toggle hit a different rule after an external insert
   // or reorder. Changed rules get a fresh id instead.
-  const oldRules = new Map<string, Array<{ id: string; type: string; text: string; enabled: number }>>();
+  const oldRules = new Map<string, Array<{ id: string; type: string; text: string; agent: string | null; enabled: number }>>();
   const oldPositions = new Map<string, number>();
   for (const set of listRuleSets(db)) {
     oldRules.set(set.id, listRules(db, set.id));
@@ -476,15 +475,26 @@ export const syncFiles = async (db: SqlDb, now = Date.now()): Promise<{ changed:
           const same = existing.find((old) => (
             old.type === rule.type
             && old.text === rule.text
+            && old.agent === agentColumn(rule.agent)
             && old.enabled === (rule.enabled ? 1 : 0)
             && !usedOldIds.has(old.id)
           ));
           const ruleId = same?.id ?? `r_${randomUUID()}`;
           usedOldIds.add(ruleId);
           db.run(
-            `INSERT INTO rules (id, rule_set_id, type, text, position, enabled, created_at, updated_at)
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
-            [ruleId, set.id, rule.type, rule.text, position, rule.enabled ? 1 : 0, now, now],
+            `INSERT INTO rules (id, rule_set_id, type, text, agent, position, enabled, created_at, updated_at)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+            [
+              ruleId,
+              set.id,
+              rule.type,
+              rule.text,
+              agentColumn(rule.agent),
+              position,
+              rule.enabled ? 1 : 0,
+              now,
+              now,
+            ],
           );
         });
       };
@@ -527,21 +537,23 @@ const directoryExists = async (directory: string): Promise<boolean> => {
   return Boolean(stat?.isDirectory());
 };
 
-const ruleObject = (rule: FileRule): Record<string, unknown> => ({
-  type: rule.type,
-  text: rule.text,
-  ...(rule.enabled ? {} : { enabled: false }),
-});
-
 // One agent is a scalar, several are a list, and none is omitted: the file
 // stays as close to hand-written YAML as the round trip allows.
 const agentObject = (agent: string[]): Record<string, unknown> => (
   agent.length === 0 ? {} : { agent: agent.length === 1 ? agent[0] : agent }
 );
 
+const ruleObject = (rule: FileRule): Record<string, unknown> => ({
+  type: rule.type,
+  text: rule.text,
+  ...(rule.enabled ? {} : { enabled: false }),
+  ...agentObject(rule.agent),
+});
+
 const rulesFor = (db: SqlDb, setId: string): FileRule[] => listRules(db, setId).map((rule) => ({
   type: rule.type,
   text: rule.text,
+  agent: agentList(rule.agent),
   enabled: rule.enabled === 1,
 }));
 
