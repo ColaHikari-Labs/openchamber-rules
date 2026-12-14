@@ -56,8 +56,12 @@ const state = {
   privateOpen: false,
   moreOpen: false,
   moreWorktreesOpen: false,
-  /** The agent picker's list is open; it closes on outside press and Escape. */
-  agentOpen: false,
+  /**
+   * The key of the set form whose agent list is open, or null. Keyed so the
+   * create form and the edit form never both show a popover; it closes on
+   * outside press and Escape.
+   */
+  agentOpen: null as string | null,
   agentQuery: '',
   /** null while loading or after a failed fetch; the field then falls back. */
   agents: null as ApiAgent[] | null,
@@ -71,6 +75,7 @@ const state = {
 const draft = {
   newSetName: '',
   newSetScope: 'global' as 'global' | 'private',
+  newSetAgent: '',
   setName: '',
   setDescription: '',
   setAgent: '',
@@ -213,31 +218,33 @@ const syncDraftsFromSet = (set: ApiRuleSet | null): void => {
 };
 
 /**
- * The agents the picker may offer, fetched once when the set form opens. A
- * failure leaves `agents` null: the field then falls back to the built-ins plus
- * the set's own names instead of blocking the form.
+ * The agents the picker may offer, fetched once when a set form opens. `key`
+ * names the form that asked (a set id, or `new` for the create form), so a late
+ * answer for a form the user left is dropped. A failure leaves `agents` null:
+ * the field then falls back to the built-ins plus the draft's own names instead
+ * of blocking the form.
  */
-const loadAgents = async (setId: string): Promise<void> => {
+const loadAgents = async (key: string): Promise<void> => {
   state.agents = null;
   state.agentsFailed = false;
   state.agentsLoading = true;
-  state.agentsFor = setId;
+  state.agentsFor = key;
   const project = currentProject();
   const query: Record<string, string> = {};
   if (project) query.projectId = project.id;
   else if (state.directory) query.directory = state.directory;
   try {
     const result = await api<{ agents: ApiAgent[] }>('GET', '/agents', undefined, query);
-    if (state.agentsFor !== setId) return;
+    if (state.agentsFor !== key) return;
     state.agents = Array.isArray(result.agents) ? result.agents : [];
   } catch {
-    if (state.agentsFor !== setId) return;
+    if (state.agentsFor !== key) return;
     state.agents = null;
     state.agentsFailed = true;
   } finally {
-    if (state.agentsFor === setId) {
+    if (state.agentsFor === key) {
       state.agentsLoading = false;
-      if (state.detailsOpen) render();
+      if (state.detailsOpen || state.newSetOpen) render();
     }
   }
 };
@@ -371,24 +378,30 @@ const selectSet = (id: string): void => {
   state.confirm = '';
   state.detailsOpen = false;
   state.addingRule = false;
-  state.agentOpen = false;
+  state.agentOpen = null;
   syncDraftsFromSet(state.boot?.sets.find((set) => set.id === id) ?? null);
   render();
 };
 
 const createSet = (projectId: string | null): void => {
   const name = draft.newSetName.trim();
-  if (!name) return;
+  const agent = typedAgents(draft.newSetAgent);
+  if (!name || !agent) return;
   void mutate(async () => {
     const created = await api<{ set: ApiRuleSet }>('POST', '/sets', {
       name,
       description: '',
+      // The service takes one name or a comma-joined string; omit the field
+      // when nothing is picked, since an empty string is not a valid name.
+      agent: agent.length > 0 ? agent.join(', ') : undefined,
       projectId: projectId ?? undefined,
     });
     state.selectedSetId = created.set.id;
     syncDraftsFromSet(created.set);
     draft.newSetName = '';
+    draft.newSetAgent = '';
     state.newSetOpen = false;
+    state.agentOpen = null;
     notify(t('notice.setCreated'));
   });
 };
@@ -727,11 +740,24 @@ const renderConfirm = (text: string, onConfirm: () => void, label = 'Delete'): H
 
 /* ------------------------------ rule sets tab ----------------------------- */
 
+/** Open the create form on a fresh agent draft and fetch the picker's list. */
+const openNewSetForm = (): void => {
+  state.newSetOpen = true;
+  state.agentOpen = null;
+  state.serviceError = '';
+  draft.newSetAgent = '';
+  void loadAgents('new');
+  render();
+};
+
 const renderNewSetForm = (): HTMLElement => {
   const boot = state.boot!;
   const form = el('div', 'surface form');
+  const agentsValid = (): boolean => typedAgents(draft.newSetAgent) !== null;
   let createButton: Handle<any> | null = null;
-  const refreshCreate = (): void => createButton?.update({ disabled: !draft.newSetName.trim() });
+  const refreshCreate = (): void => createButton?.update({
+    disabled: !draft.newSetName.trim() || !agentsValid(),
+  });
   form.append(control(mountTextField, {
     label: t('form.name'),
     value: draft.newSetName,
@@ -758,11 +784,13 @@ const renderNewSetForm = (): HTMLElement => {
     },
   });
   form.append(scopeSelect.node);
+  // Same picker as the edit form: the draft is the only difference.
+  form.append(renderAgentField('new', 'newSetAgent', refreshCreate));
   const actions = el('div', 'form-actions');
   const create = controlHandle(mountButton, {
     label: t('actions.create'),
     size: 'sm',
-    disabled: !draft.newSetName.trim(),
+    disabled: !draft.newSetName.trim() || !agentsValid(),
     onClick: () => createSet(draft.newSetScope === 'private' ? boot.currentProject?.id ?? null : null),
   });
   createButton = create.handle;
@@ -773,6 +801,7 @@ const renderNewSetForm = (): HTMLElement => {
     variant: 'secondary',
     onClick: () => {
       state.newSetOpen = false;
+      state.agentOpen = null;
       render();
     },
   }));
@@ -792,9 +821,14 @@ const renderSetsTab = (): HTMLElement => {
     size: 'sm',
     variant: state.newSetOpen ? 'secondary' : 'default',
     onClick: () => {
-      state.newSetOpen = !state.newSetOpen;
-      state.serviceError = '';
-      render();
+      if (state.newSetOpen) {
+        state.newSetOpen = false;
+        state.agentOpen = null;
+        state.serviceError = '';
+        render();
+        return;
+      }
+      openNewSetForm();
     },
   }));
   rail.append(railHead);
@@ -834,18 +868,27 @@ const AGENT_SOURCE_KEYS: Record<ApiAgentSource, Parameters<typeof t>[0]> = {
  * save path and its validation are unchanged. A name the endpoint did not list
  * can still be typed: the picker adds it as `used`, because an agent that is
  * not declared anywhere must remain scopeable.
+ *
+ * `key` identifies the form holding the field (a set id, or `new` for the
+ * create form) so only one popover can be open at a time. `draftKey` picks the
+ * draft string to read and write; `refresh` re-evaluates that form's submit
+ * button after every change.
  */
-const renderAgentField = (set: ApiRuleSet, refreshSave: () => void): HTMLElement => {
+const renderAgentField = (
+  key: string,
+  draftKey: 'setAgent' | 'newSetAgent',
+  refresh: () => void,
+): HTMLElement => {
   const field = el('div', 'agent-field');
   const label = el('span', 'agent-label', t('form.agent'));
-  label.id = `agent-label-${set.id}`;
+  label.id = `agent-label-${key}`;
   const picker = el('div', 'agent-control');
   picker.tabIndex = 0;
   picker.setAttribute('role', 'group');
   picker.setAttribute('aria-labelledby', label.id);
   picker.setAttribute('aria-haspopup', 'dialog');
-  picker.setAttribute('aria-expanded', state.agentOpen ? 'true' : 'false');
-  picker.dataset.open = state.agentOpen ? 'true' : 'false';
+  picker.setAttribute('aria-expanded', state.agentOpen === key ? 'true' : 'false');
+  picker.dataset.open = state.agentOpen === key ? 'true' : 'false';
   const chips = el('div', 'agent-chips');
   const chevron = el('span', 'agent-chevron', '⌄');
   chevron.setAttribute('aria-hidden', 'true');
@@ -857,15 +900,15 @@ const renderAgentField = (set: ApiRuleSet, refreshSave: () => void): HTMLElement
     ? t('form.agentLoading')
     : state.agentsFailed ? t('form.agentFallback') : t('form.agentHelper'));
 
-  const selected = (): string[] => typedAgents(draft.setAgent) ?? [];
+  const selected = (): string[] => typedAgents(draft[draftKey]) ?? [];
   let search: HTMLInputElement | null = null;
   let paintList = (): void => undefined;
 
   const write = (names: string[], repaint = false): void => {
-    draft.setAgent = names.join(', ');
+    draft[draftKey] = names.join(', ');
     paintChips();
     error.hidden = true;
-    refreshSave();
+    refresh();
     if (repaint) paintList();
   };
   const paintChips = (): void => {
@@ -893,26 +936,26 @@ const renderAgentField = (set: ApiRuleSet, refreshSave: () => void): HTMLElement
   paintChips();
 
   const open = (): void => {
-    if (state.agentOpen) return;
-    state.agentOpen = true;
+    if (state.agentOpen === key) return;
+    state.agentOpen = key;
     state.agentQuery = '';
     render();
   };
   const close = (): void => {
-    if (!state.agentOpen) return;
-    state.agentOpen = false;
+    if (state.agentOpen !== key) return;
+    state.agentOpen = null;
     render();
   };
   picker.addEventListener('click', (event) => {
     if (event.target instanceof Element && event.target.closest('.agent-chip-x')) return;
-    if (state.agentOpen) close();
+    if (state.agentOpen === key) close();
     else open();
   });
   picker.addEventListener('keydown', (event) => {
     if (event.target !== picker) return;
     if (event.key === 'Enter' || event.key === ' ') {
       event.preventDefault();
-      if (state.agentOpen) close();
+      if (state.agentOpen === key) close();
       else open();
     } else if (event.key === 'ArrowDown') {
       event.preventDefault();
@@ -922,7 +965,7 @@ const renderAgentField = (set: ApiRuleSet, refreshSave: () => void): HTMLElement
 
   field.append(label, picker);
 
-  if (state.agentOpen) {
+  if (state.agentOpen === key) {
     const popover = el('div', 'agent-popover');
     popover.setAttribute('role', 'dialog');
     popover.setAttribute('aria-label', t('form.agent'));
@@ -1043,7 +1086,7 @@ const renderSetForm = (set: ApiRuleSet): HTMLElement => {
   }));
   // The whole set shares one agent scope: a rule has none of its own. The
   // picker writes the same comma-joined string the text field used to.
-  form.append(renderAgentField(set, refreshSave));
+  form.append(renderAgentField(set.id, 'setAgent', refreshSave));
   const actions = el('div', 'form-actions');
   const save = controlHandle(mountButton, {
     label: t('actions.save'),
@@ -1059,7 +1102,7 @@ const renderSetForm = (set: ApiRuleSet): HTMLElement => {
     variant: 'secondary',
     onClick: () => {
       state.detailsOpen = false;
-      state.agentOpen = false;
+      state.agentOpen = null;
       syncDraftsFromSet(set);
       render();
     },
@@ -1287,8 +1330,7 @@ const renderSetDetail = (): HTMLElement => {
       action: {
         label: t('actions.newRuleSet'),
         onClick: () => {
-          state.newSetOpen = true;
-          render();
+          openNewSetForm();
         },
       },
     }));
@@ -1309,7 +1351,7 @@ const renderSetDetail = (): HTMLElement => {
     variant: 'ghost',
     onClick: () => {
       state.detailsOpen = true;
-      state.agentOpen = false;
+      state.agentOpen = null;
       syncDraftsFromSet(set);
       void loadAgents(set.id);
       render();
@@ -1627,7 +1669,7 @@ const start = async (): Promise<void> => {
     }
     // The agent popover sits in the field, so pressing inside it must not close it.
     if (state.agentOpen && !inside('.agent-field')) {
-      state.agentOpen = false;
+      state.agentOpen = null;
       changed = true;
     }
     if (changed) render();
@@ -1636,7 +1678,7 @@ const start = async (): Promise<void> => {
     if (event.key !== 'Escape') return;
     if (!state.moreOpen && !state.agentOpen) return;
     state.moreOpen = false;
-    state.agentOpen = false;
+    state.agentOpen = null;
     render();
   });
   host.onReady((context) => {
@@ -1657,7 +1699,7 @@ const start = async (): Promise<void> => {
     state.detailsOpen = false;
     state.addingRule = false;
     state.privateOpen = false;
-    state.agentOpen = false;
+    state.agentOpen = null;
     void run(async () => {
       await syncThenLoad();
     });
