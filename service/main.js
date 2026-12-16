@@ -8634,6 +8634,7 @@ var syncFiles = async (db, now = Date.now()) => {
     errors.push(errorAt(globalRulesDirectory(), "", `has more than ${MAX_SETS} sets`));
   const projects = listProjects(db);
   const projectFiles = new Map;
+  const livePrivateIds = new Set(sources.filter((source) => source.kind === "project-set").map((source) => privateSetId(path5.basename(source.file, path5.extname(source.file)))));
   for (const project of projects) {
     const own = sources.filter((source) => source.projectId === project.id);
     for (const source of own) {
@@ -8643,7 +8644,7 @@ var syncFiles = async (db, now = Date.now()) => {
     }
     const rootExists = await directoryExists(project.root_directory);
     if (!rootExists) {
-      const cached = listProjectRuleSets(db, project.id).map((set) => ({
+      const cached = listProjectRuleSets(db, project.id).filter((set) => !livePrivateIds.has(set.id)).map((set) => ({
         id: set.id,
         name: set.name,
         description: set.description,

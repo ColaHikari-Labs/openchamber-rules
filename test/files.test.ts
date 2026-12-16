@@ -240,6 +240,31 @@ rules:
   });
 
 
+  test('a live project file wins over a cached set from a missing project root', async () => {
+    const { project, data } = rootsState;
+    const moved = path.join(path.dirname(project), 'moved');
+    await mkdir(moved, { recursive: true });
+    const db = openDatabase(path.join(data, 'rules.db'));
+    store.upsertProject(db, { id: 'p1', name: 'Old', rootDirectory: project, now: 1 });
+    store.upsertProject(db, { id: 'p2', name: 'New', rootDirectory: moved, now: 2 });
+    store.createRuleSet(db, { name: 'Own rules', projectId: 'p1', now: 3 });
+    await persistAllFiles(db);
+    await rm(project, { recursive: true, force: true });
+    await mkdir(projectRulesDirectory(moved), { recursive: true });
+    await writeFile(projectSetFile(moved, 'own-rules'), `version: 1
+name: Own rules
+rules:
+  - type: required
+    text: Moved rule
+`, 'utf8');
+
+    const synced = await syncFiles(db);
+    expect(synced.errors).toEqual([]);
+    expect(store.listProjectRuleSets(db, 'p1')).toEqual([]);
+    expect(store.listProjectRuleSets(db, 'p2').map((set) => set.id)).toEqual(['private:own-rules']);
+    expect(store.listRules(db, 'private:own-rules').map((rule) => rule.text)).toEqual(['Moved rule']);
+  });
+
   test('a write to a healthy set is not failed by another broken file', async () => {
     const { data } = rootsState;
     const db = openDatabase(path.join(data, 'rules.db'));

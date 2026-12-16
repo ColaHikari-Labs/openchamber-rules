@@ -394,6 +394,14 @@ export const syncFiles = async (db: SqlDb, now = Date.now()): Promise<{ changed:
 
   const projects = listProjects(db);
   const projectFiles = new Map<string, ProjectFile>();
+  // Private set ids are derived from the file name alone, so a cached set from
+  // a missing project root can collide with a file another project now owns
+  // (for example after moving rules to a different project). Files on disk win.
+  const livePrivateIds = new Set(
+    sources
+      .filter((source) => source.kind === 'project-set')
+      .map((source) => privateSetId(path.basename(source.file, path.extname(source.file)))),
+  );
   for (const project of projects) {
     const own = sources.filter((source) => source.projectId === project.id);
     for (const source of own) {
@@ -406,18 +414,20 @@ export const syncFiles = async (db: SqlDb, now = Date.now()): Promise<{ changed:
       // An unmounted volume or a moved checkout must not block the rest of the
       // library. Keep this project's cached rules in the rebuild; they are
       // written back when the directory is available again.
-      const cached = listProjectRuleSets(db, project.id).map((set) => ({
-        id: set.id,
-        name: set.name,
-        description: set.description,
-        agent: agentList(set.agent),
-        rules: listRules(db, set.id).map((rule) => ({
-          type: rule.type,
-          text: rule.text,
-          agent: agentList(rule.agent),
-          enabled: rule.enabled === 1,
-        })),
-      }));
+      const cached = listProjectRuleSets(db, project.id)
+        .filter((set) => !livePrivateIds.has(set.id))
+        .map((set) => ({
+          id: set.id,
+          name: set.name,
+          description: set.description,
+          agent: agentList(set.agent),
+          rules: listRules(db, set.id).map((rule) => ({
+            type: rule.type,
+            text: rule.text,
+            agent: agentList(rule.agent),
+            enabled: rule.enabled === 1,
+          })),
+        }));
       projectFiles.set(project.id, { privateSets: cached });
       continue;
     }
