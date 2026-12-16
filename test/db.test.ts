@@ -39,16 +39,17 @@ describe('the data model holds outside the panel', () => {
     const db = setup();
     const first = createRuleSet(db, { name: 'Private', projectId: 'p1', now: 2 });
     const second = createRuleSet(db, { name: 'Second', projectId: 'p1', now: 3 });
-    expect(first.id).toBe('private:private');
-    expect(second.id).toBe('private:second');
+    expect(first.id).toBe('private:p1:private');
+    expect(second.id).toBe('private:p1:second');
     expect(listProjectRuleSets(db, 'p1').map((set) => [set.id, set.position])).toEqual([
-      ['private:private', 0],
-      ['private:second', 1],
+      ['private:p1:private', 0],
+      ['private:p1:second', 1],
     ]);
     reorderProjectRuleSets(db, 'p1', [second.id, first.id]);
     expect(listProjectRuleSets(db, 'p1').map((set) => set.id)).toEqual([second.id, first.id]);
     expect(() => createRuleSet(db, { name: 'Global' })).not.toThrow();
-    expect(() => createRuleSet(db, { name: 'Other private', projectId: 'p2' })).not.toThrow();
+    const otherPrivate = createRuleSet(db, { name: 'Private', projectId: 'p2' });
+    expect(otherPrivate.id).toBe('private:p2:private');
   });
 
   test('a set keeps its agents as a comma-joined column and names none by default', () => {

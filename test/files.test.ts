@@ -48,8 +48,10 @@ afterAll(async () => {
 });
 
 test('a private set id has to name a safe file', () => {
+  expect(privateSetFileId('private:p1:project-rules')).toBe('project-rules');
   expect(privateSetFileId('private:project-rules')).toBe('project-rules');
   expect(privateSetFileId('private:../escape')).toBeNull();
+  expect(privateSetFileId('private:p1:../escape')).toBeNull();
   expect(privateSetFileId('project-rules')).toBeNull();
 });
 
@@ -261,8 +263,42 @@ rules:
     const synced = await syncFiles(db);
     expect(synced.errors).toEqual([]);
     expect(store.listProjectRuleSets(db, 'p1')).toEqual([]);
-    expect(store.listProjectRuleSets(db, 'p2').map((set) => set.id)).toEqual(['private:own-rules']);
-    expect(store.listRules(db, 'private:own-rules').map((rule) => rule.text)).toEqual(['Moved rule']);
+    expect(store.listProjectRuleSets(db, 'p2').map((set) => set.id)).toEqual(['private:p2:own-rules']);
+    expect(store.listRules(db, 'private:p2:own-rules').map((rule) => rule.text)).toEqual(['Moved rule']);
+  });
+
+  test('two projects may keep a rule file with the same name', async () => {
+    const { project, data } = rootsState;
+    const other = path.join(path.dirname(project), 'other');
+    await mkdir(other, { recursive: true });
+    const db = openDatabase(path.join(data, 'rules.db'));
+    store.upsertProject(db, { id: 'p1', name: 'One', rootDirectory: project, now: 1 });
+    store.upsertProject(db, { id: 'p2', name: 'Two', rootDirectory: other, now: 2 });
+    await mkdir(projectRulesDirectory(project), { recursive: true });
+    await mkdir(projectRulesDirectory(other), { recursive: true });
+    await writeFile(projectSetFile(project, 'project-rules'), `version: 1
+name: One rules
+rules:
+  - type: required
+    text: Rule one
+`, 'utf8');
+    await writeFile(projectSetFile(other, 'project-rules'), `version: 1
+name: Two rules
+rules:
+  - type: required
+    text: Rule two
+`, 'utf8');
+
+    const synced = await syncFiles(db);
+    expect(synced.errors).toEqual([]);
+    expect(store.listProjectRuleSets(db, 'p1').map((set) => [set.id, set.name])).toEqual([
+      ['private:p1:project-rules', 'One rules'],
+    ]);
+    expect(store.listProjectRuleSets(db, 'p2').map((set) => [set.id, set.name])).toEqual([
+      ['private:p2:project-rules', 'Two rules'],
+    ]);
+    expect(store.listRules(db, 'private:p1:project-rules').map((rule) => rule.text)).toEqual(['Rule one']);
+    expect(store.listRules(db, 'private:p2:project-rules').map((rule) => rule.text)).toEqual(['Rule two']);
   });
 
   test('a write to a healthy set is not failed by another broken file', async () => {

@@ -57,7 +57,7 @@ The panel offers a picker instead of a text field: the built-ins, the agents fro
 Rule content lives in plain YAML files so an agent (or you) can edit it directly:
 
 - `~/.openchamber/rules/<set-id>.yaml` holds one global set. The file name is the set id.
-- `<project>/.openchamber/rules/<set-id>.yaml` holds one private set. The file name is the set id, so a project can keep several private sets side by side.
+- `<project>/.openchamber/rules/<set-id>.yaml` holds one private set. The file name is the set's slug within that project, so different projects can keep files with the same name and a project can keep several private sets side by side.
 
 Which sets a project uses is not in a YAML file. Every project reads every global set, ordered by set id. A project reads its own private sets first, and their order is stored by the extension in its database; that order survives a missing or broken YAML file.
 

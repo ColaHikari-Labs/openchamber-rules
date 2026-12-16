@@ -3,7 +3,7 @@
 // the same pair the OpenChamber server uses for its message index.
 import { createRequire } from 'node:module';
 import { randomUUID } from 'node:crypto';
-import { agentColumn, type RuleType } from '../shared.ts';
+import { agentColumn, privateSetId, type RuleType } from '../shared.ts';
 
 export { RULE_TYPES, isRuleType } from '../shared.ts';
 export type { RuleType } from '../shared.ts';
@@ -363,17 +363,19 @@ export const createRuleSet = (
   input: { name: string; description?: string; agent?: string[]; projectId?: string | null; now?: number },
 ): RuleSetRow => {
   const now = nowMs(input.now);
-  // The file name is the id: readable, stable across a rebuild from YAML, and
-  // unique because a private set namespaces its slug with `private:`.
+  // The file name is the id slug: readable, stable across a rebuild from YAML,
+  // and unique because a private set namespaces its slug with its project.
   const base = input.name
     .toLowerCase()
     .normalize('NFKD')
     .replace(/[^a-z0-9]+/g, '-')
     .replace(/^-+|-+$/g, '')
     .slice(0, 48) || 'set';
-  let id = input.projectId ? `private:${base}` : base;
+  let id = input.projectId ? privateSetId(input.projectId, base) : base;
   let suffix = 2;
-  while (getRuleSet(db, id)) id = `${input.projectId ? 'private:' : ''}${base}-${suffix++}`;
+  while (getRuleSet(db, id)) {
+    id = input.projectId ? privateSetId(input.projectId, `${base}-${suffix++}`) : `${base}-${suffix++}`;
+  }
   let position = 0;
   if (input.projectId) {
     const last = db.get<{ position: number | null }>(

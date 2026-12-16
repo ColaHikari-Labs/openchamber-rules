@@ -272,7 +272,7 @@ const parseGlobalSet = (text: string | null, file: string, id: string): Parsed<F
   return { value: { id, name, description, agent, rules }, errors };
 };
 
-const parseProjectSet = (text: string | null, file: string, fileId: string): Parsed<LocalSet> => {
+const parseProjectSet = (text: string | null, file: string, projectId: string, fileId: string): Parsed<LocalSet> => {
   const errors: ApiFileError[] = [];
   const parsed = parseYaml(text, file);
   errors.push(...parsed.errors);
@@ -290,7 +290,7 @@ const parseProjectSet = (text: string | null, file: string, fileId: string): Par
   const agent = agentField(parsed.value.agent, file, 'agent', errors);
   const rules = parseRules(parsed.value.rules, file, 'rules', errors);
   if (errors.length > 0 || agent === null) return { value: null, errors };
-  return { value: { id: privateSetId(fileId), name, description, agent, rules }, errors };
+  return { value: { id: privateSetId(projectId, fileId), name, description, agent, rules }, errors };
 };
 
 const yamlPaths = async (directory: string): Promise<string[]> => {
@@ -394,13 +394,13 @@ export const syncFiles = async (db: SqlDb, now = Date.now()): Promise<{ changed:
 
   const projects = listProjects(db);
   const projectFiles = new Map<string, ProjectFile>();
-  // Private set ids are derived from the file name alone, so a cached set from
-  // a missing project root can collide with a file another project now owns
-  // (for example after moving rules to a different project). Files on disk win.
-  const livePrivateIds = new Set(
+  // A cached set from a missing project root can carry the same file name as a
+  // file another project now owns (for example after moving rules to a
+  // different project). Files on disk win.
+  const livePrivateFileIds = new Set(
     sources
       .filter((source) => source.kind === 'project-set')
-      .map((source) => privateSetId(path.basename(source.file, path.extname(source.file)))),
+      .map((source) => path.basename(source.file, path.extname(source.file))),
   );
   for (const project of projects) {
     const own = sources.filter((source) => source.projectId === project.id);
@@ -415,7 +415,7 @@ export const syncFiles = async (db: SqlDb, now = Date.now()): Promise<{ changed:
       // library. Keep this project's cached rules in the rebuild; they are
       // written back when the directory is available again.
       const cached = listProjectRuleSets(db, project.id)
-        .filter((set) => !livePrivateIds.has(set.id))
+        .filter((set) => !livePrivateFileIds.has(privateSetFileId(set.id) ?? ''))
         .map((set) => ({
           id: set.id,
           name: set.name,
@@ -446,7 +446,7 @@ export const syncFiles = async (db: SqlDb, now = Date.now()): Promise<{ changed:
         continue;
       }
       fileIds.add(fileId);
-      const parsed = parseProjectSet(source.text, source.file, fileId);
+      const parsed = parseProjectSet(source.text, source.file, project.id, fileId);
       errors.push(...parsed.errors);
       if (parsed.value) privateSets.push(parsed.value);
     }

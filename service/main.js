@@ -7300,11 +7300,13 @@ var BUILTIN_AGENTS = [
 ];
 var PRIVATE_SET_PREFIX = "private:";
 var SET_FILE_ID_PATTERN = /^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$/;
-var privateSetId = (fileId) => `${PRIVATE_SET_PREFIX}${fileId}`;
+var privateSetId = (projectId, fileId) => `${PRIVATE_SET_PREFIX}${projectId}:${fileId}`;
 var privateSetFileId = (setId) => {
   if (!setId.startsWith(PRIVATE_SET_PREFIX))
     return null;
-  const fileId = setId.slice(PRIVATE_SET_PREFIX.length);
+  const rest = setId.slice(PRIVATE_SET_PREFIX.length);
+  const separator = rest.lastIndexOf(":");
+  const fileId = separator >= 0 ? rest.slice(separator + 1) : rest;
   return SET_FILE_ID_PATTERN.test(fileId) ? fileId : null;
 };
 
@@ -7508,10 +7510,11 @@ var deleteDirectory = (db, directory, projectId) => {
 var createRuleSet = (db, input) => {
   const now = nowMs(input.now);
   const base = input.name.toLowerCase().normalize("NFKD").replace(/[^a-z0-9]+/g, "-").replace(/^-+|-+$/g, "").slice(0, 48) || "set";
-  let id = input.projectId ? `private:${base}` : base;
+  let id = input.projectId ? privateSetId(input.projectId, base) : base;
   let suffix = 2;
-  while (getRuleSet(db, id))
-    id = `${input.projectId ? "private:" : ""}${base}-${suffix++}`;
+  while (getRuleSet(db, id)) {
+    id = input.projectId ? privateSetId(input.projectId, `${base}-${suffix++}`) : `${base}-${suffix++}`;
+  }
   let position = 0;
   if (input.projectId) {
     const last = db.get("SELECT MAX(position) AS position FROM rule_sets WHERE project_id = ?", [input.projectId]);
@@ -8524,7 +8527,7 @@ var parseGlobalSet = (text, file, id) => {
     return { value: null, errors };
   return { value: { id, name, description, agent, rules }, errors };
 };
-var parseProjectSet = (text, file, fileId) => {
+var parseProjectSet = (text, file, projectId, fileId) => {
   const errors = [];
   const parsed = parseYaml(text, file);
   errors.push(...parsed.errors);
@@ -8544,7 +8547,7 @@ var parseProjectSet = (text, file, fileId) => {
   const rules = parseRules(parsed.value.rules, file, "rules", errors);
   if (errors.length > 0 || agent === null)
     return { value: null, errors };
-  return { value: { id: privateSetId(fileId), name, description, agent, rules }, errors };
+  return { value: { id: privateSetId(projectId, fileId), name, description, agent, rules }, errors };
 };
 var yamlPaths = async (directory) => {
   try {
@@ -8634,7 +8637,7 @@ var syncFiles = async (db, now = Date.now()) => {
     errors.push(errorAt(globalRulesDirectory(), "", `has more than ${MAX_SETS} sets`));
   const projects = listProjects(db);
   const projectFiles = new Map;
-  const livePrivateIds = new Set(sources.filter((source) => source.kind === "project-set").map((source) => privateSetId(path5.basename(source.file, path5.extname(source.file)))));
+  const livePrivateFileIds = new Set(sources.filter((source) => source.kind === "project-set").map((source) => path5.basename(source.file, path5.extname(source.file))));
   for (const project of projects) {
     const own = sources.filter((source) => source.projectId === project.id);
     for (const source of own) {
@@ -8644,7 +8647,7 @@ var syncFiles = async (db, now = Date.now()) => {
     }
     const rootExists = await directoryExists(project.root_directory);
     if (!rootExists) {
-      const cached = listProjectRuleSets(db, project.id).filter((set) => !livePrivateIds.has(set.id)).map((set) => ({
+      const cached = listProjectRuleSets(db, project.id).filter((set) => !livePrivateFileIds.has(privateSetFileId(set.id) ?? "")).map((set) => ({
         id: set.id,
         name: set.name,
         description: set.description,
@@ -8675,7 +8678,7 @@ var syncFiles = async (db, now = Date.now()) => {
         continue;
       }
       fileIds.add(fileId);
-      const parsed = parseProjectSet(source.text, source.file, fileId);
+      const parsed = parseProjectSet(source.text, source.file, project.id, fileId);
       errors.push(...parsed.errors);
       if (parsed.value)
         privateSets.push(parsed.value);
@@ -8880,7 +8883,7 @@ var persistAllFiles = async (db, scope = {}) => {
 
 // service/main.ts
 var EXTENSION_ID = "rules";
-var VERSION = "0.1.0";
+var VERSION = "0.1.1";
 var MAX_BODY_BYTES = 8 * 1024 * 1024;
 
 class HttpError extends Error {

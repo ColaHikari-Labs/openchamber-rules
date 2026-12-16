@@ -56,13 +56,17 @@ export const BUILTIN_AGENTS: ReadonlyArray<{ name: string; mode: 'primary' | 'su
 export const PRIVATE_SET_PREFIX = 'private:';
 export const SET_FILE_ID_PATTERN = /^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$/;
 
-/** A private set's id namespaces its file name, which is also its readable slug. */
-export const privateSetId = (fileId: string): string => `${PRIVATE_SET_PREFIX}${fileId}`;
+/** A private set's id namespaces its project and file name, so two projects may use the same file name. */
+export const privateSetId = (projectId: string, fileId: string): string => (
+  `${PRIVATE_SET_PREFIX}${projectId}:${fileId}`
+);
 
 /** The file name (without `.yaml`) a private set is stored under; null when it is unsafe. */
 export const privateSetFileId = (setId: string): string | null => {
   if (!setId.startsWith(PRIVATE_SET_PREFIX)) return null;
-  const fileId = setId.slice(PRIVATE_SET_PREFIX.length);
+  const rest = setId.slice(PRIVATE_SET_PREFIX.length);
+  const separator = rest.lastIndexOf(':');
+  const fileId = separator >= 0 ? rest.slice(separator + 1) : rest;
   return SET_FILE_ID_PATTERN.test(fileId) ? fileId : null;
 };
 
