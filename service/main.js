@@ -8880,10 +8880,55 @@ var persistAllFiles = async (db, scope = {}) => {
   }
   return errors;
 };
+// package.json
+var package_default = {
+  name: "openchamber-rules",
+  version: "0.1.1",
+  private: true,
+  type: "module",
+  openchamber: {
+    apiVersion: 1,
+    engines: {
+      openchamber: ">=2.7.0"
+    },
+    id: "rules",
+    name: "Rules",
+    icon: "list-check-2",
+    contributes: {
+      panel: {
+        entry: "panel/index.html"
+      },
+      opencodePlugin: "plugin",
+      service: {
+        entry: "service/main.js",
+        runtime: "host",
+        permissions: {
+          exec: ["git"]
+        }
+      },
+      instructions: true,
+      sessionEvents: {
+        events: ["session-created"]
+      },
+      capabilities: ["sessions"]
+    }
+  },
+  scripts: {
+    build: "bun run build:panel && bun run build:service",
+    "build:panel": "bunx openchamber-guest-bundle panel/main.ts panel/main.js",
+    "build:service": "bunx openchamber-guest-bundle --node service/main.ts service/main.js",
+    check: "bunx openchamber-guest-check",
+    test: "bun test test"
+  },
+  dependencies: {
+    "@openchamber/sdk": "2.7.0",
+    yaml: "^2.9.1"
+  }
+};
 
 // service/main.ts
 var EXTENSION_ID = "rules";
-var VERSION = "0.1.1";
+var VERSION = package_default.version;
 var MAX_BODY_BYTES = 8 * 1024 * 1024;
 
 class HttpError extends Error {

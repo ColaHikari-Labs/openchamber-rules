@@ -33,9 +33,10 @@ import {
 } from './model.ts';
 import { AGENT_NAME_PATTERN, RULE_TYPES, agentList } from '../shared.ts';
 import type { ApiBootstrap, ApiInjectReport } from '../shared.ts';
+import packageJson from '../package.json';
 
 const EXTENSION_ID = 'rules';
-const VERSION = '0.1.1';
+const VERSION: string = packageJson.version;
 const MAX_BODY_BYTES = 8 * 1024 * 1024;
 
 class HttpError extends Error {
